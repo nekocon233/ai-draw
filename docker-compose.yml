@@ -91,8 +91,8 @@ services:
     container_name: ai-draw-caddy
     restart: unless-stopped
     ports:
-      # 只绑回环：HTTPS/域名由外层 frp 在云端终止，打到本机回环 14601
-      - "127.0.0.1:${FRONTEND_HTTP_PORT:?FRONTEND_HTTP_PORT is required}:80"
+      # 绑全部网卡：云端 Caddy 经 wg0 直连 10.99.0.2:14601（2026-11-02 起不再用 DNAT）
+      - "0.0.0.0:${FRONTEND_HTTP_PORT:?FRONTEND_HTTP_PORT is required}:80"
     environment:
       - BACKEND_PORT=${SERVER_PORT:?SERVER_PORT is required}
     volumes:
