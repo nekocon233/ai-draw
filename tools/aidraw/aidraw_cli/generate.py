@@ -41,7 +41,7 @@ def resolve_workflow(name: Optional[str], has_refs: bool) -> str:
 
 
 def workflow_meta(client: Client, workflow: str) -> dict:
-    data = client.json("GET", "/api/service/workflows", auth=False)
+    data = client.json("GET", "/api/service/workflows", auth=bool(client.token))
     for item in data.get("workflows", []):
         if item.get("key") == workflow:
             return item

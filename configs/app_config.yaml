@@ -89,6 +89,19 @@ workflow_defaults:
           label: "提示词"
           type: "text"
           default: ""
+    agy_image:
+      provider: "agy_image"
+      label: "Antigravity · 订阅生图"
+      description: "使用个人 Antigravity 订阅生成或编辑一张图片，支持最多 3 张有序参考图"
+      category: "生图"
+      method: "Antigravity · 订阅生图"
+      reference_image_label: "参考图"
+      reference_image_description: "最多添加 3 张参考图，输入 @ 可以指定图片"
+      requires_image: false
+      supports_multi_image: true
+      max_reference_images: 3
+      output_type: "image"
+      parameters: []
     minimax_h3_ref:
       provider: "comfyui_minimax_h3_ref"
       label: "动作参考视频（MiniMax H3）"

@@ -50,7 +50,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
         app.include_router(session_router, prefix="/api")
         app.include_router(service_router, prefix="/api")
         app.dependency_overrides[get_ai_draw_service] = lambda: SimpleNamespace(
-            catalog=SimpleNamespace(list=lambda: list(self.defaults.workflow_metadata)),
+            catalog=SimpleNamespace(list=lambda: [{"key": key} for key in self.defaults.workflow_metadata]),
             get_current_workflow=lambda: "minimax_h3",
         )
         app.dependency_overrides[get_db] = database
@@ -87,8 +87,7 @@ class WorkflowDefaultsTests(unittest.TestCase):
         self.assertIsNone(config["prompt"])
 
     def test_registration_and_new_sessions_use_the_configured_default(self):
-        with patch("server.api.user.hash_password", return_value="unused"), \
-                patch("server.api.user.create_access_token", return_value="test-token"):
+        with patch("server.api.user.hash_password", return_value="unused"):
             response = self.client.post("/api/auth/register", json={
                 "username": "new-owner", "password": "unused", "invite_code": "test-invite",
             })

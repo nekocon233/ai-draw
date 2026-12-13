@@ -5,9 +5,10 @@ import ChatInput from './components/ChatInput';
 import StatusBar from './components/StatusBar';
 import ChatSessionSidebar from './components/ChatSessionSidebar';
 import LoginModal from './components/LoginModal';
+import { apiService } from './api/services';
 import { wsManager } from './api/websocket';
 import { useAppStore } from './stores/appStore';
-import { AUTH_REQUIRED_EVENT, clearAccessToken, getAccessTokenExpiry, isLoggedIn } from './utils/helpers';
+import { isLoggedIn, watchAccessToken } from './utils/helpers';
 import { useGenerationConnection } from './features/generation/useGenerationConnection';
 import ReviewGateBar from './features/agent/ReviewGateBar';
 import './App.css';
@@ -42,34 +43,11 @@ function AppContent() {
     };
   }, []);
 
-  useEffect(() => {
-    const expiresAt = getAccessTokenExpiry();
-    if (expiresAt === null) return;
-    const delay = expiresAt - Date.now();
-    if (delay <= 0) {
-      clearAccessToken();
-      return;
-    }
-    const timer = window.setTimeout(clearAccessToken, delay);
-    return () => window.clearTimeout(timer);
-  }, []);
-
-  useEffect(() => {
-    const lockApplication = () => {
-      setForceLoginOpen(true);
-      wsManager.disconnect();
-      useAppStore.getState().reset();
-    };
-    const handleStorage = (event: StorageEvent) => {
-      if (event.key === 'access_token' && !event.newValue) lockApplication();
-    };
-    window.addEventListener(AUTH_REQUIRED_EVENT, lockApplication);
-    window.addEventListener('storage', handleStorage);
-    return () => {
-      window.removeEventListener(AUTH_REQUIRED_EVENT, lockApplication);
-      window.removeEventListener('storage', handleStorage);
-    };
-  }, []);
+  useEffect(() => watchAccessToken(() => {
+    setForceLoginOpen(true);
+    wsManager.disconnect();
+    useAppStore.getState().reset();
+  }, apiService.refreshLogin), []);
 
   const controlSelectedColor = isDark ? '#6ea8fe' : '#2563eb';
   const controlSelectedHoverColor = isDark ? '#8bb9ff' : '#1d4ed8';

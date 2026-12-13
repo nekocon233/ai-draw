@@ -27,6 +27,17 @@ interface APISuccessResponse<T = unknown> {
 
 export type APIResponse<T = unknown> = APISuccessResponse<T> | APIErrorResponse;
 
+function reportAuthenticationError(request: AxiosError<APIErrorResponse>['config'], detail: string) {
+  const authorization = request?.headers.get('Authorization');
+  if (request?.url?.startsWith('/auth/') || typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) {
+    message.error(detail);
+    return;
+  }
+  if (clearAccessToken(authorization.slice('Bearer '.length))) {
+    message.error('认证失败，请重新登录');
+  }
+}
+
 const client = axios.create({
   baseURL: '/api',
   timeout: 300000, // 5 分钟
@@ -38,6 +49,7 @@ const client = axios.create({
 // 请求拦截器 - 添加 Token
 client.interceptors.request.use(
   config => {
+    if (config.headers.has('Authorization')) return config;
     const token = getAccessToken();
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
@@ -69,6 +81,7 @@ client.interceptors.response.use(
   },
   (error: AxiosError<APIErrorResponse>) => {
     if (axios.isCancel(error)) return Promise.reject(error);
+    if (error.config?.url === '/auth/refresh' || error.config?.url === '/auth/logout') return Promise.reject(error);
     console.error('Response error:', error);
     
     // 处理网络错误
@@ -91,8 +104,7 @@ client.interceptors.response.use(
       // 特殊错误码处理
       switch (errorCode) {
         case 'AUTHENTICATION_ERROR':
-          clearAccessToken();
-          message.error('认证失败，请重新登录');
+          reportAuthenticationError(error.config, errorMessage);
           break;
           
         case 'AUTHORIZATION_ERROR':
@@ -139,8 +151,7 @@ client.interceptors.response.use(
           message.error(`请求参数错误: ${errorMessage}`);
           break;
         case 401:
-          clearAccessToken();
-          message.error('认证失败，请重新登录');
+          reportAuthenticationError(error.config, errorMessage);
           break;
         case 403:
           message.error('权限不足');

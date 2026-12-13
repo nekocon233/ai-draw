@@ -54,6 +54,7 @@
 
 - Public endpoints are `/api/auth/register`, `/api/auth/login`, `/api/service/status`, `/api/service/workflows`, `/api/service/workflow/defaults`, and `/health`.
 - Registration requires the configured `INVITE_CODE`.
+- Browser login lasts 30 days per signing. The frontend starts renewing in the final 7 days, and a still-valid legacy JWT is upgraded when the page opens. `/api/auth/refresh` requires the signed browser JWT and, for upgraded sessions, the matching HttpOnly renewal cookie. `/api/auth/logout` revokes that browser session. Agent PATs retain their own lifetime and revocation.
 - Media, prompt, chat/session, user-config, reference-image, service-control, and WebSocket operations require authentication.
 - `server/auth.py` provides `get_current_user` and `get_current_user_optional`; the optional dependency is currently unused by routes.
 - The frontend presents a non-closable login/register modal when no valid JWT is available. Guest persistence branches remain in older frontend helpers but are not an active product mode.
@@ -63,6 +64,7 @@
 ## Data Model And Schema Changes
 
 - `User`: account data.
+- `BrowserSession`: renewable browser login with a hashed cookie credential, server-side expiry and revocation. Startup `create_all()` adds this table to existing deployments.
 - `UserConfig`: per-user workflow and UI defaults.
 - `ChatSession`: conversation metadata, pin state, and saved generation configuration.
 - `ChatSessionGroup`: user-owned single-level project groups with pin/collapse state. `chat_sessions.group_id` is nullable and uses `ON DELETE SET NULL`; deleting a group preserves conversations and media. Startup DDL adds the group FK/index and `user_configs.ungrouped_collapsed` idempotently. Group organisation does not update conversation activity timestamps.
@@ -95,11 +97,12 @@
 ## Workflows
 
 - Workflow metadata lives at `configs/app_config.yaml` under `workflow_defaults.workflow_metadata`.
-- Selectable workflow IDs are the metadata keys: `qwen_image_21_t2i`, `qwen_image_21_i2i`, `gpt_image`, `minimax_h3`, `minimax_h3_ref`, and `minimax_h3_face`. The default is `qwen_image_21_t2i`.
+- Public workflow IDs are `qwen_image_21_t2i`, `qwen_image_21_i2i`, `gpt_image`, `minimax_h3`, `minimax_h3_ref`, and `minimax_h3_face`. The default is `qwen_image_21_t2i`. `agy_image` is visible and callable only by the configured `AGY_IMAGE_OWNER_ID`.
 - Image workflows support 1–16 results per request through count metadata; video workflows remain limited to one. Each ResultGrid image/video has a delete button in its media action overlay (no separate selection mode), using `DELETE /api/chat/sessions/{session_id}/messages/{message_id}/media`; retain the round and other results, preserve seed alignment, and unlink only unreferenced files.
 - Z-Image (`t2i`) is retired from the application. Preserve its model/LoRA files, training data and outputs, and historical messages/media. Old sessions fall back to an available workflow without carrying over retired LoRAs; old messages cannot be regenerated directly.
 - `qwen_image_21_t2i` / `qwen_image_21_i2i`: unified Qwen-Image-2.1 entry, separate native ComfyUI API graphs, up to three references in this app, optional compatible model-only LoRAs and RGBA PNG output. LoRAs are listed in `lora_models`; an entry may set `default_strength` (0.8 otherwise), used when a LoRA is first picked in an empty row, while switching an existing row to another LoRA keeps its strength. `Daikei` is the style-free v2 retrain (renamed from `DaikeiV2` on 2026-09-30, history migrated); the first version stays installed as `DaikeiV1.safetensors` but unlisted. Model filenames use `QWEN_IMAGE_21_*` settings. See `docs/qwen_image_21.md`; training uses AI Toolkit `arch: qwen_image_2`.
 - `gpt_image`: OpenAI-compatible image generation/editing with optional multi-image input (up to 16 ordered reference slots via `reference_images`; legacy `reference_image/_2/_3` request fields are absorbed at the boundary). Message/session persistence dual-writes the `reference_images` JSON column and the legacy three columns, falling back to the latter for historical rows. Other multi-image workflows default to 3 slots; `max_reference_images` metadata sets the per-workflow cap.
+- `agy_image`: optional personal Antigravity workflow for one image and up to three ordered references. The `agy-image` Compose profile runs the official CLI through ACP on a private Unix socket. OAuth state stays in the runner volume. See `docs/antigravity_image.md` for activation and login renewal.
 - Wan (`flf2v` / `i2v`) is retired. Its application graphs, provider/request code, loop/frame controls, dedicated prompt analysis, installed weights and saved ComfyUI workflows are removed. Preserve historical messages/media and legacy database fields; old sessions use the common workflow fallback and old messages cannot be regenerated directly. Keep shared ComfyUI nodes and upstream code intact.
 - `minimax_h3`: displayed as `MiniMax H3 · 首尾帧`; ComfyUI MiniMax H3 text/optional-keyframe video with optional native audio.
 - All three H3 workflows share the `h3_audio` select (`silent` by default, or `native`). H3 always samples audio jointly, so silent mode removes the `h3_decode_audio` node and muxes video without a track. Frames are unchanged. Sessions and messages without the key, including old history, are silent.

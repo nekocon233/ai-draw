@@ -4,7 +4,8 @@ import { LoadingOutlined, UserOutlined, LogoutOutlined, LoginOutlined } from '@a
 import { useAppStore } from '../stores/appStore';
 import { useShallow } from 'zustand/react/shallow';
 import LoginModal from './LoginModal';
-import { isLoggedIn as checkLoggedIn, getUsername, clearAccessToken } from '../utils/helpers';
+import { apiService } from '../api/services';
+import { isLoggedIn as checkLoggedIn, getUsername, getAccessToken, clearAccessToken } from '../utils/helpers';
 import { clearExpansionDrafts } from '../utils/promptExpansionDrafts';
 
 export function AccountMenu({ collapsed = false }: { collapsed?: boolean }) {
@@ -12,10 +13,12 @@ export function AccountMenu({ collapsed = false }: { collapsed?: boolean }) {
   const [username, setUsername] = useState(getUsername() || '');
   const isLoggedIn = checkLoggedIn();
 
-  const handleLogout = () => {
-    clearAccessToken();
+  const handleLogout = async () => {
+    const token = getAccessToken();
+    clearAccessToken(token ?? undefined);
     clearExpansionDrafts(); // 扩写草稿含创作内容，退出登录时一并清除
     setUsername('');
+    if (token) await apiService.logout(token).catch(() => undefined);
     window.location.reload(); // 刷新页面清空状态
   };
 

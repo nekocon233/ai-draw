@@ -21,6 +21,7 @@ services:
       - uploads-data:/app/uploads
       # 持久化 Hugging Face 权重，避免每次部署后重新下载 ToonOut/BiRefNet
       - huggingface-cache:/root/.cache/huggingface
+      - agy-image-ipc:/run/agy-image:ro
     environment:
       - PYTHONUNBUFFERED=1
       - SERVER_PORT=${SERVER_PORT:?SERVER_PORT is required}
@@ -59,6 +60,25 @@ services:
       - "8317"
     networks:
       - ai-draw-network
+
+  # 个人订阅通过官方 Antigravity CLI 的 ACP 会话使用，登录状态仅挂载到此服务。
+  agy-image:
+    build:
+      context: .
+      dockerfile: tools/agy_image/Dockerfile
+    profiles: ["agy-image"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:mode=1777,size=512m
+    volumes:
+      - agy-image-state:/home/agy
+      - agy-image-ipc:/run/agy-image
+    networks:
+      - agy-image-network
 
   # ============================================
   # PostgreSQL 数据库
@@ -113,6 +133,8 @@ services:
 networks:
   ai-draw-network:
     driver: bridge
+  agy-image-network:
+    driver: bridge
 
 # ============================================
 # 数据卷
@@ -127,4 +149,8 @@ volumes:
   frontend-dist:
     driver: local
   codex-proxy-auth:
+    driver: local
+  agy-image-state:
+    driver: local
+  agy-image-ipc:
     driver: local

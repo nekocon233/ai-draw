@@ -100,7 +100,7 @@ def run_doctor(args, config, client):
 
     check("service", service)
     check("slot", lambda: client.json("GET", "/api/agent/slot"))
-    check("workflows", lambda: [item["key"] for item in client.json("GET", "/api/service/workflows", auth=False)["workflows"]])
+    check("workflows", lambda: [item["key"] for item in client.json("GET", "/api/service/workflows", auth=bool(client.token))["workflows"]])
     check("loras", lambda: [item["label"] for item in client.json(
         "GET", "/api/service/loras", params={"workflow": "qwen_image_21_t2i"})["models"]], required=False)
 
@@ -120,7 +120,7 @@ def run_doctor(args, config, client):
 # ---------------------------------------------------------------- catalog
 
 def run_workflows(args, config, client):
-    workflows = client.json("GET", "/api/service/workflows", auth=False)["workflows"]
+    workflows = client.json("GET", "/api/service/workflows", auth=bool(client.token))["workflows"]
     return {"ok": True, "workflows": [{
         "id": item["key"], "label": item["label"], "output": item["output_type"], "max_count": item["max_count"],
         "max_reference_images": item.get("max_reference_images"),

@@ -2,6 +2,7 @@
 用户认证和授权
 """
 from datetime import datetime, timedelta
+from hashlib import sha256
 from typing import Optional
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -10,7 +11,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from server.agent_bridge.tokens import PAT_PREFIX, user_for_access_token
 from server.database import get_db
-from server.models import User
+from server.models import BrowserSession, User
 from utils.config_loader import get_auth_config
 
 # 密码加密上下文
@@ -33,26 +34,48 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     """验证密码"""
     return pwd_context.verify(plain_password, hashed_password)
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+def create_access_token(
+    data: dict, expires_delta: Optional[timedelta] = None, *, expires_at: Optional[datetime] = None,
+) -> str:
     """创建 JWT Token"""
     to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    expire = expires_at or datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def decode_access_token(token: str) -> Optional[dict]:
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM], options={"require_exp": True})
+    except JWTError:
+        return None
+    return payload if payload.get("sub") else None
+
+
+def legacy_browser_session_id(token: str) -> str:
+    return sha256(token.encode()).hexdigest()[:32]
 
 
 def get_user_from_token(token: str, db: Session) -> Optional[User]:
     """验证 JWT 或 Agent 访问令牌，返回仍处于启用状态的用户。"""
     if token.startswith(PAT_PREFIX):
         return user_for_access_token(db, token)
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username = payload.get("sub")
-        if not username:
-            return None
-    except JWTError:
+    payload = decode_access_token(token)
+    if payload is None:
         return None
-    return db.query(User).filter(User.username == username, User.is_active == True).first()
+    users = db.query(User).filter(User.username == payload["sub"], User.is_active.is_(True))
+    if "sid" in payload:
+        users = users.join(BrowserSession, BrowserSession.user_id == User.id).filter(
+            BrowserSession.id == payload["sid"],
+            BrowserSession.revoked_at.is_(None),
+            BrowserSession.expires_at > datetime.utcnow(),
+        )
+    else:
+        revoked = db.query(BrowserSession.id).filter(
+            BrowserSession.id == legacy_browser_session_id(token), BrowserSession.revoked_at.is_not(None),
+        ).exists()
+        users = users.filter(~revoked)
+    return users.first()
 
 def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
@@ -89,6 +112,12 @@ def get_current_user_optional(
         return None
     
     return get_user_from_token(credentials.credentials, db)
+
+def can_use_agy_image(user_id: Optional[int]) -> bool:
+    from utils.config_loader import get_config
+
+    return user_id is not None and user_id == get_config().agy_image.owner_id
+
 
 def authenticate_user(db: Session, username: str, password: str) -> Optional[User]:
     """验证用户名和密码"""

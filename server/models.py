@@ -25,6 +25,17 @@ class User(Base):
     messages = relationship("ChatMessage", back_populates="user", cascade="all, delete-orphan")
     reference_images = relationship("ReferenceImage", back_populates="user", cascade="all, delete-orphan")
 
+class BrowserSession(Base):
+    """One renewable login in a browser."""
+    __tablename__ = "browser_sessions"
+
+    id = Column(String(32), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    renewal_hash = Column(String(64), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+
+
 class UserConfig(Base):
     """用户配置表"""
     __tablename__ = "user_configs"

@@ -1109,6 +1109,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
     set({
       currentSessionId: null, composerSessionId: null, sessionConfigStatus: 'idle',
       sessionConfigError: null, sessionConfigSaveError: null, sessions: [],
+      currentWorkflow: DEFAULT_CONFIG.WORKFLOW, availableWorkflows: [],
       prompt: '',
       loraPrompt: '',
       promptPreset: null,
@@ -1207,8 +1208,10 @@ export const useAppStore = create<AppState>((set, get, store) => ({
 
   // 加载可用工作流列表
   loadAvailableWorkflows: async () => {
+    const accountEpoch = sessionAccountEpoch;
     try {
       const response = await apiService.getWorkflows();
+      if (accountEpoch !== sessionAccountEpoch) return;
       const workflows = response.workflows || [];
       const defaultWorkflow = response.default_workflow;
       

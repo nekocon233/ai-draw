@@ -2,7 +2,8 @@
 用户认证和配置管理 API
 """
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from typing import Optional
@@ -13,9 +14,10 @@ from server.models import User, UserConfig, ChatMessage, ChatSession, GeneratedI
 from server.auth import (
     get_current_user,
     hash_password,
-    create_access_token,
-    authenticate_user
+    authenticate_user,
+    security,
 )
+from server.browser_sessions import start_browser_login, renew_browser_login, end_browser_login
 from utils.file_storage import get_file_storage
 from utils.media_file_references import (
     canonical_upload_url,
@@ -63,7 +65,7 @@ class UpdateConfigRequest(BaseModel):
 # ============ 用户认证 API ============
 
 @router.post("/auth/register", response_model=TokenResponse)
-def register(request: RegisterRequest, db: Session = Depends(get_db)):
+def register(request: RegisterRequest, http_request: Request, response: Response, db: Session = Depends(get_db)):
     """用户注册"""
     # 验证邀请码
     from utils.config_loader import get_config as _get_cfg
@@ -106,17 +108,12 @@ def register(request: RegisterRequest, db: Session = Depends(get_db)):
         images_per_row=cfg.workflow_defaults.col_count
     )
     db.add(config)
-    db.commit()
-    db.refresh(user)
-    
+    token = start_browser_login(db, user, http_request, response)
     print(f"[Auth] 新用户注册: {user.username}")
-    
-    # 生成 Token
-    token = create_access_token(data={"sub": user.username})
     return TokenResponse(access_token=token)
 
 @router.post("/auth/login", response_model=TokenResponse)
-def login(request: LoginRequest, db: Session = Depends(get_db)):
+def login(request: LoginRequest, http_request: Request, response: Response, db: Session = Depends(get_db)):
     """用户登录"""
     user = authenticate_user(db, request.username, request.password)
     if not user:
@@ -128,13 +125,32 @@ def login(request: LoginRequest, db: Session = Depends(get_db)):
     
     # 更新最后登录时间
     user.last_login = datetime.now()
-    db.commit()
-    
+    token = start_browser_login(db, user, http_request, response)
     print(f"[Auth] 用户登录: {user.username}")
-    
-    # 生成 Token
-    token = create_access_token(data={"sub": user.username})
     return TokenResponse(access_token=token)
+
+
+@router.post("/auth/refresh", response_model=TokenResponse)
+def refresh_login(
+    request: Request,
+    response: Response,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: Session = Depends(get_db),
+):
+    token = renew_browser_login(db, credentials.credentials if credentials else "", request, response)
+    return TokenResponse(access_token=token)
+
+
+@router.post("/auth/logout", status_code=204, response_class=Response)
+def logout(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: Session = Depends(get_db),
+):
+    response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+    if credentials:
+        end_browser_login(db, credentials.credentials, request, response)
+    return response
 
 # ============ 用户配置 API ============
 

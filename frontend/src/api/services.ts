@@ -198,6 +198,16 @@ export const apiService = {
   
   login: (data: { username: string; password: string }): Promise<AuthResponse> =>
     client.post('/auth/login', data),
+
+  refreshLogin: async (token: string): Promise<string> => {
+    const response = await client.post<AuthResponse, AuthResponse>('/auth/refresh', null, {
+      headers: { Authorization: `Bearer ${token}` }, timeout: 15_000,
+    });
+    return response.access_token;
+  },
+
+  logout: (token: string): Promise<void> =>
+    client.post('/auth/logout', null, { headers: { Authorization: `Bearer ${token}` }, timeout: 5_000 }),
   
   // 当前工作流适配且已安装的 LoRA
   getLoraModels: (workflow: string): Promise<LoraModelsResponse> =>

@@ -70,6 +70,18 @@ class GptImageConfig(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
+class AgyImageConfig(BaseSettings):
+    """The ai-draw account entitled to use the personal Antigravity login."""
+    owner_id: Optional[int] = Field(gt=0, validation_alias="AGY_IMAGE_OWNER_ID")
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("owner_id", mode="before")
+    @classmethod
+    def empty_owner_disables_workflow(cls, value):
+        return None if value == "" else value
+
+
 class QwenImage21Config(BaseSettings):
     """Official ComfyUI filenames for the unified Qwen-Image-2.1 model."""
     model: str = Field(min_length=1, validation_alias="QWEN_IMAGE_21_MODEL_FILE")
@@ -174,7 +186,7 @@ class AuthConfig(BaseSettings):
     """认证配置"""
     jwt_secret_key: str = Field(validation_alias="JWT_SECRET_KEY")
     jwt_algorithm: str = Field(validation_alias="JWT_ALGORITHM")
-    jwt_access_token_expire_minutes: int = Field(validation_alias="JWT_EXPIRE_MINUTES")
+    jwt_access_token_expire_minutes: int = Field(gt=0, validation_alias="JWT_EXPIRE_MINUTES")
     invite_code: str = Field(validation_alias="INVITE_CODE")
     
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -230,6 +242,7 @@ class Config(BaseSettings):
     codex_llm: CodexLLMConfig = Field(default_factory=CodexLLMConfig)
     pixel_lab: PixelLabConfig = Field(default_factory=PixelLabConfig)
     gpt_image: GptImageConfig = Field(default_factory=GptImageConfig)
+    agy_image: AgyImageConfig = Field(default_factory=AgyImageConfig)
     qwen_image_21: QwenImage21Config = Field(default_factory=QwenImage21Config)
     video_frames: VideoFramesConfig = Field(default_factory=VideoFramesConfig)
     image_upscale: ImageUpscaleConfig = Field(default_factory=ImageUpscaleConfig)

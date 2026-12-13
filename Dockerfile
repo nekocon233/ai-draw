@@ -79,8 +79,8 @@ COPY utils/ ./utils/
 COPY configs/ ./configs/
 COPY run.py .
 
-# 创建 uploads 目录
-RUN mkdir -p /app/uploads
+# 创建上传目录和 Antigravity 私有 socket 卷的挂载目录
+RUN mkdir -p /app/uploads && install -d -m 0700 -o 10001 -g 10001 /run/agy-image
 
 # 启动命令 - 使用 run.py 从配置读取端口
 CMD ["python", "run.py"]

@@ -21,17 +21,27 @@ export function isLoggedIn(): boolean {
   return expiresAt !== null && expiresAt > Date.now();
 }
 
-export function getAccessTokenExpiry(): number | null {
-  const token = localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN);
+interface AccessTokenClaims {
+  exp: number;
+  iat?: number;
+  sid?: string;
+}
+
+function readAccessTokenClaims(token: string | null): AccessTokenClaims | null {
   if (!token) return null;
   try {
     const encodedPayload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
     const paddedPayload = encodedPayload.padEnd(Math.ceil(encodedPayload.length / 4) * 4, '=');
-    const payload = JSON.parse(atob(paddedPayload)) as { exp?: number };
-    return typeof payload.exp === 'number' ? payload.exp * 1000 : null;
+    const payload = JSON.parse(atob(paddedPayload)) as AccessTokenClaims;
+    return Number.isFinite(payload.exp) ? payload : null;
   } catch {
     return null;
   }
+}
+
+export function getAccessTokenExpiry(token = getAccessToken()): number | null {
+  const claims = readAccessTokenClaims(token);
+  return claims ? claims.exp * 1000 : null;
 }
 
 /**
@@ -49,12 +59,88 @@ export function setAccessToken(token: string): void {
 }
 
 /**
- * 清除访问令牌
+ * 清除当前登录，异步回调可指定它持有的访问令牌。
  */
-export function clearAccessToken(): void {
+export function clearAccessToken(expectedToken?: string): boolean {
+  if (expectedToken !== undefined && getAccessToken() !== expectedToken) return false;
   localStorage.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
   localStorage.removeItem(STORAGE_KEYS.USERNAME);
   requireAuthentication();
+  return true;
+}
+
+const AUTH_RENEWAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTH_RENEWAL_RETRY_MS = 60_000;
+
+export function watchAccessToken(onAuthRequired: () => void, refresh?: (token: string) => Promise<string>): () => void {
+  let timer: number | undefined;
+  let renewing = false;
+  let stopped = false;
+  let retryToken: string | undefined;
+  let retryAt = 0;
+  const lock = () => {
+    window.clearTimeout(timer);
+    onAuthRequired();
+  };
+  const checkExpiry = () => {
+    window.clearTimeout(timer);
+    const token = getAccessToken();
+    const claims = readAccessTokenClaims(token);
+    if (!token || !claims) return;
+    const now = Date.now();
+    const expiresAt = claims.exp * 1000;
+    if (expiresAt <= now) {
+      if (!renewing) clearAccessToken(token);
+      return;
+    }
+    let wakeAt = expiresAt;
+    if (refresh && !renewing) {
+      const lifetime = typeof claims.iat === 'number' ? (claims.exp - claims.iat) * 1000 : AUTH_RENEWAL_WINDOW_MS * 2;
+      const windowMs = Math.min(AUTH_RENEWAL_WINDOW_MS, Math.max(0, lifetime / 2));
+      const refreshAt = Math.max(claims.sid ? expiresAt - windowMs : now, token === retryToken ? retryAt : 0);
+      if (refreshAt <= now) {
+        renewing = true;
+        void renew(token, refresh);
+      } else {
+        wakeAt = Math.min(wakeAt, refreshAt);
+      }
+    }
+    // 浏览器定时器有最大延迟，后台恢复时以当前保存的登录为准。
+    timer = window.setTimeout(checkExpiry, Math.min(wakeAt - now, 2_147_483_647));
+  };
+  const renew = async (token: string, requestRefresh: (token: string) => Promise<string>) => {
+    try {
+      const next = await requestRefresh(token);
+      if (!stopped && getAccessToken() === token && (getAccessTokenExpiry(next) ?? 0) > Date.now()) {
+        setAccessToken(next);
+      }
+    } catch {
+      // 续签失败时仍可使用当前凭据，下一轮按时间重试。
+    } finally {
+      renewing = false;
+      retryToken = token;
+      retryAt = Date.now() + AUTH_RENEWAL_RETRY_MS;
+      if (!stopped) checkExpiry();
+    }
+  };
+  const handleStorage = (event: StorageEvent) => {
+    if (event.storageArea !== localStorage || (event.key !== STORAGE_KEYS.ACCESS_TOKEN && event.key !== null)) return;
+    if (getAccessToken()) checkExpiry();
+    else lock();
+  };
+  window.addEventListener(AUTH_REQUIRED_EVENT, lock);
+  window.addEventListener('storage', handleStorage);
+  window.addEventListener('focus', checkExpiry);
+  window.addEventListener('online', checkExpiry);
+  checkExpiry();
+  return () => {
+    stopped = true;
+    window.clearTimeout(timer);
+    window.removeEventListener(AUTH_REQUIRED_EVENT, lock);
+    window.removeEventListener('storage', handleStorage);
+    window.removeEventListener('focus', checkExpiry);
+    window.removeEventListener('online', checkExpiry);
+  };
 }
 
 /**

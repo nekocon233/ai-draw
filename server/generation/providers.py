@@ -98,6 +98,7 @@ def build_provider_registry(comfyui) -> ProviderRegistry:
     """Composition root: new adapters are registered here, not in the runner."""
     from comfyui.structures.minimax_h3 import validate_minimax_h3_options
     from comfyui.structures.seed import H3_SEED_OPTION, QWEN_SEED_OPTION
+    from .agy_image import AgyImageProvider
     from .qwen_image_21 import QwenImage21Provider, validate_qwen_image_21
     from .minimax_h3_ref import MiniMaxH3ReferenceProvider, validate_motion_references
 
@@ -120,6 +121,7 @@ def build_provider_registry(comfyui) -> ProviderRegistry:
         validate=lambda params: validate_minimax_h3_options(params.workflow_options), seed_option=H3_SEED_OPTION,
     )
     registry.register("openai_image", OpenAIImageProvider())
+    registry.register("agy_image", AgyImageProvider())
     motion_provider = MiniMaxH3ReferenceProvider(comfyui)
     registry.register(
         "comfyui_minimax_h3_ref", motion_provider,

@@ -8,6 +8,7 @@ from dotenv import dotenv_values
 from pydantic import ValidationError
 
 from utils.config_loader import (
+    AgyImageConfig,
     AIPromptConfig,
     AppConfig,
     AuthConfig,
@@ -28,6 +29,7 @@ from utils.config_loader import (
 
 
 ENV_SETTINGS_CLASSES = (
+    AgyImageConfig,
     AIPromptConfig,
     AppConfig,
     AuthConfig,
@@ -71,6 +73,8 @@ class ConfigLoaderTests(unittest.TestCase):
                 os.chdir(previous_cwd)
 
         self.assertEqual(config.codex_llm.model, "gpt-6-astra")
+        self.assertIsNone(config.agy_image.owner_id)
+        self.assertEqual(config.auth.jwt_access_token_expire_minutes, 43200)
         aliases = {field.validation_alias for cls in ENV_SETTINGS_CLASSES for field in cls.model_fields.values()}
         self.assertTrue(aliases.issubset(values.keys()))
 

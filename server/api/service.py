@@ -1,14 +1,16 @@
 """
 服务状态管理 API
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
 
 from server.ai_draw_service import AIDrawService, get_ai_draw_service
-from server.auth import get_current_user
+from server.auth import can_use_agy_image, get_current_user, get_current_user_optional
+from server.models import User
 from server.schemas import ServiceStatusResponse
 from server.generation.tasks import TaskBusyError
 from server.lora_catalog import workflow_lora_options
+from utils.agy_image_protocol import WORKFLOW as AGY_IMAGE_WORKFLOW
 
 router = APIRouter(prefix="/service", tags=["服务管理"])
 
@@ -52,21 +54,32 @@ async def stop_service(service: AIDrawService = Depends(get_ai_draw_service)) ->
 
 
 @router.get("/workflows")
-async def get_available_workflows(service: AIDrawService = Depends(get_ai_draw_service)) -> dict:
+async def get_available_workflows(
+    response: Response,
+    service: AIDrawService = Depends(get_ai_draw_service),
+    current_user: User | None = Depends(get_current_user_optional),
+) -> dict:
     """获取可用的工作流列表和默认工作流"""
     from utils.config_loader import get_config
 
+    response.headers["Cache-Control"] = "private, no-store"
+    workflows = service.catalog.list()
+    if not can_use_agy_image(current_user.id if current_user else None):
+        workflows = [item for item in workflows if item["key"] != AGY_IMAGE_WORKFLOW]
     return {
-        "workflows": service.catalog.list(),
+        "workflows": workflows,
         "default_workflow": get_config().workflow_defaults.current_workflow_type,
     }
 
 
-@router.get("/loras", dependencies=[Depends(get_current_user)])
+@router.get("/loras")
 async def get_workflow_loras(
     workflow: str,
     service: AIDrawService = Depends(get_ai_draw_service),
+    current_user: User = Depends(get_current_user),
 ) -> dict:
+    if workflow == AGY_IMAGE_WORKFLOW and not can_use_agy_image(current_user.id):
+        raise HTTPException(status_code=404, detail=f"未知工作流: {workflow}")
     try:
         metadata = service.catalog.metadata(workflow)
     except ValueError as error:
@@ -82,14 +95,17 @@ async def get_workflow_loras(
 
 
 @router.get("/workflow/defaults")
-async def get_workflow_defaults() -> dict:
+async def get_workflow_defaults(
+    response: Response,
+    current_user: User | None = Depends(get_current_user_optional),
+) -> dict:
     """获取工作流默认配置"""
     from utils.config_loader import get_config
-    config = get_config()
-    return {
-        "success": True,
-        "defaults": config.workflow_defaults.model_dump()
-    }
+    response.headers["Cache-Control"] = "private, no-store"
+    defaults = get_config().workflow_defaults.model_dump()
+    if not can_use_agy_image(current_user.id if current_user else None):
+        defaults["workflow_metadata"].pop(AGY_IMAGE_WORKFLOW, None)
+    return {"success": True, "defaults": defaults}
 
 
 @router.post("/workflow/switch", dependencies=[Depends(get_current_user)])
@@ -98,6 +114,8 @@ async def switch_workflow(
     service: AIDrawService = Depends(get_ai_draw_service)
 ) -> dict:
     """切换工作流"""
+    if workflow_type == AGY_IMAGE_WORKFLOW:
+        raise HTTPException(status_code=422, detail=f"未知服务工作流: {workflow_type}")
     try:
         service.switch_workflow(workflow_type)
     except TaskBusyError as error:

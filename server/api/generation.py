@@ -7,13 +7,14 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from server.ai_draw_service import AIDrawService, get_ai_draw_service
-from server.auth import get_current_user
+from server.auth import can_use_agy_image, get_current_user
 from server.database import get_db
 from server.generation.contracts import GenerationParameters, TaskContext
 from server.generation.coordinator import GenerationCoordinator
 from server.generation.tasks import TaskBusyError, TaskConflictError, TaskOwnershipError
 from server.models import ChatMessage, ChatSession, GeneratedImage, User
 from server.schemas import GenerateMediaRequest, GenerateMediaResponse
+from utils.agy_image_protocol import WORKFLOW as AGY_IMAGE_WORKFLOW
 from utils.media_file_references import user_owns_media_path
 from utils.reference_video import motion_video_owner
 
@@ -67,6 +68,8 @@ async def generate_media(
     generation: GenerationCoordinator = Depends(get_generation_coordinator),
     db: Session = Depends(get_db),
 ) -> GenerateMediaResponse:
+    if request.workflow == AGY_IMAGE_WORKFLOW and not can_use_agy_image(current_user.id):
+        raise HTTPException(status_code=403, detail="当前账号无权使用此生图工作流")
     if bool(request.message_id) != bool(request.session_id):
         raise HTTPException(status_code=400, detail="message_id 和 session_id 必须同时提供")
     if request.append_results and not request.message_id:

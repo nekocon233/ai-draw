@@ -36,16 +36,17 @@ class WebSocketManager {
     const wsUrl = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
 
     try {
-      this.ws = new WebSocket(wsUrl);
+      const socket = new WebSocket(wsUrl);
+      this.ws = socket;
 
-      this.ws.onopen = () => {
+      socket.onopen = () => {
         console.log('WebSocket 连接成功，会话ID:', this.sessionId);
         this.reconnectAttempts = 0;
         // 发送会话ID到服务器
         this.send({ type: 'init', session_id: this.sessionId });
       };
 
-      this.ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
           this.handlers.forEach(handler => handler(data));
@@ -54,17 +55,15 @@ class WebSocketManager {
         }
       };
 
-      this.ws.onerror = (error) => {
+      socket.onerror = (error) => {
         console.error('WebSocket 错误:', error);
       };
 
-      this.ws.onclose = event => {
+      socket.onclose = event => {
+        if (this.ws !== socket) return;
         console.log('WebSocket 连接关闭');
         this.ws = null;
-        if (event.code === 1008) {
-          clearAccessToken();
-          return;
-        }
+        if (event.code === 1008 && clearAccessToken(token)) return;
         this.scheduleReconnect();
       };
     } catch (error) {
