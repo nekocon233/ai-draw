@@ -1,0 +1,253 @@
+import { create } from 'zustand';
+import { live2dApi } from './api';
+import { clock } from './clock';
+import { useJobs, type Draft } from './create/jobStore';
+import type { JobDetail } from './create/plan';
+import { readStudioLink, studioLink } from './deepLink';
+import { findAction } from './document';
+import { record, redo, startHistory, undo, type History } from './history';
+import type { Player } from './engine';
+import type { StageController } from './stageController';
+import type { Action, FieldRef, ProjectDetail, StudioDocument, Values } from './types';
+
+export type Tool = 'select' | 'rig' | 'mesh' | 'hand';
+export type Backdrop = 'plain' | 'grid' | 'dark';
+export type SaveState = 'saved' | 'dirty' | 'saving' | 'failed' | 'conflict';
+type ProjectInfo = Omit<ProjectDetail, 'document'>;
+
+interface StudioState {
+  open: boolean;
+  /** creating：正在看从图片新建的任务，内容在 create/jobStore.ts。 */
+  status: 'picking' | 'loading' | 'ready' | 'failed' | 'creating';
+  error: string | null;
+  project: ProjectInfo | null;
+  history: History<StudioDocument> | null;
+  saveState: SaveState;
+  selected: string | null;
+  field: FieldRef | null;
+  tool: Tool;
+  /** 临时顶替的通道数值，点“添加关键帧”才写进动作。 */
+  overrides: Values;
+  playing: boolean;
+  speed: number;
+  loop: boolean;
+  guides: boolean;
+  solo: boolean;
+  backdrop: Backdrop;
+  /** 在画布上移动、旋转、缩放时，同组的部件一起动。 */
+  together: boolean;
+
+  openStudio: (projectId?: string | null) => void;
+  /** 离开当前工程：先保存；没存上就留在原处并返回 false，force 时丢掉改动照样离开。 */
+  leave: (target: 'chat' | 'projects', force?: boolean) => Promise<boolean>;
+  loadProject: (projectId: string) => Promise<void>;
+  /** 用一张图新建；没有保存的工程会先保存。 */
+  createFrom: (draft: Draft) => Promise<void>;
+  openJob: (job: JobDetail | string) => Promise<void>;
+  showProjects: () => void;
+  adoptProject: (detail: ProjectDetail) => void;
+  edit: (label: string, change: (document: StudioDocument) => StudioDocument, mergeKey?: string) => void;
+  /** 等过上传之后再改：这期间换了工程就不写，返回 false。 */
+  editIn: (projectId: string, label: string, change: (document: StudioDocument) => StudioDocument) => boolean;
+  undo: () => void;
+  redo: () => void;
+  rename: (name: string) => void;
+  save: () => Promise<void>;
+  select: (partId: string | null) => void;
+  setField: (field: FieldRef | null) => void;
+  setTool: (tool: Tool) => void;
+  setOverride: (channel: string, values: number[]) => void;
+  setOverrides: (values: Values) => void;
+  clearOverrides: (channel?: string) => void;
+  setPlaying: (playing: boolean) => void;
+  setSpeed: (speed: number) => void;
+  setLoop: (loop: boolean) => void;
+  setActive: (actionId: string) => void;
+  toggle: (key: 'guides' | 'solo' | 'together') => void;
+  setBackdrop: (backdrop: Backdrop) => void;
+}
+
+/** 正在画这个工程的播放器和画布。不放进状态：它们自己会变，界面不需要跟着重渲染。 */
+export const stage: { player: Player | null; controller: StageController | null } = { player: null, controller: null };
+
+const AUTOSAVE_MS = 1200;
+let timer: number | undefined;
+let saving: Promise<void> | null = null;
+let pendingName: string | null = null;
+let loadToken = 0;
+
+const syncUrl = (id: string | null, open: boolean) => {
+  window.history?.replaceState(window.history.state, '', studioLink(window.location.href, id, open));
+};
+
+const blank = {
+  selected: null, field: null, overrides: {}, playing: false, solo: false, saveState: 'saved' as SaveState, error: null,
+};
+
+export const useStudio = create<StudioState>((set, get) => {
+  const schedule = () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void get().save(), AUTOSAVE_MS);
+  };
+  const changed = (history: History<StudioDocument>) => {
+    if (history === get().history) return;
+    set({ history, saveState: get().saveState === 'conflict' ? 'conflict' : 'dirty' });
+    if (get().saveState !== 'conflict') schedule();
+  };
+  const show = (detail: ProjectDetail) => {
+    const { document, ...project } = detail;
+    pendingName = null;
+    window.clearTimeout(timer);
+    clock.set({ time: 0, values: {} });
+    set({ ...blank, status: 'ready', project, history: startHistory(document), playing: true });
+    syncUrl(project.project_id, true);
+    void useJobs.getState().loadRedraws(project.project_id);
+  };
+  /** 换工程、去看任务之前，把正在改的工程存好放下。没存上就留在原处，顶栏会显示怎么回事。 */
+  const putDown = async (): Promise<boolean> => !get().project || get().leave('projects');
+
+  return {
+    open: false, status: 'picking', project: null, history: null, tool: 'select', speed: 1, loop: true, guides: false, backdrop: 'plain', together: false, ...blank,
+
+    openStudio: projectId => {
+      set({ open: true });
+      const current = get().project?.project_id;
+      if (projectId && projectId !== current) void putDown().then(ok => { if (ok) void get().loadProject(projectId); });
+      else if (current) syncUrl(current, true);
+      else if (get().status === 'creating') syncUrl(useJobs.getState().job?.job_id ?? null, true);
+      else { set({ status: 'picking' }); syncUrl(null, true); }
+    },
+    leave: async (target, force = false) => {
+      if (!force) {
+        await get().save();
+        if (get().saveState !== 'saved') return false;
+      }
+      window.clearTimeout(timer);
+      loadToken += 1;
+      if (get().status === 'creating') useJobs.getState().close();
+      set({ ...blank, open: target === 'projects', project: null, history: null, status: 'picking' });
+      syncUrl(null, target === 'projects');
+      return true;
+    },
+    createFrom: async draft => {
+      if (!await putDown()) { set({ open: true }); return; }
+      useJobs.getState().startDraft(draft);
+      set({ open: true, status: 'creating' });
+      syncUrl(null, true);
+    },
+    openJob: async job => {
+      if (!await putDown()) { set({ open: true }); return; }
+      const id = typeof job === 'string' ? job : job.job_id;
+      if (typeof job === 'string') void useJobs.getState().open(job);
+      else useJobs.getState().adopt(job);
+      set({ open: true, status: 'creating' });
+      syncUrl(id, true);
+    },
+    showProjects: () => { void get().leave('projects'); },
+    loadProject: async projectId => {
+      const token = ++loadToken;
+      if (get().status === 'creating') useJobs.getState().close();
+      set({ ...blank, status: 'loading', project: null, history: null });
+      try {
+        const detail = await live2dApi.get(projectId);
+        if (token === loadToken) show(detail);
+      } catch (error) {
+        if (token === loadToken) set({ status: 'failed', error: error instanceof Error ? error.message : '工程打不开' });
+      }
+    },
+    adoptProject: detail => { loadToken += 1; show(detail); },
+
+    edit: (label, change, mergeKey) => {
+      const history = get().history;
+      if (history) changed(record(history, change(history.present), label, mergeKey ?? null));
+    },
+    editIn: (projectId, label, change) => {
+      if (get().project?.project_id !== projectId) return false;
+      get().edit(label, change);
+      return true;
+    },
+    undo: () => { const history = get().history; if (history) changed(undo(history)); },
+    redo: () => { const history = get().history; if (history) changed(redo(history)); },
+    rename: name => {
+      const project = get().project;
+      const clean = name.trim().slice(0, 80);
+      if (!project || !clean || clean === project.name) return;
+      pendingName = clean;
+      set({ project: { ...project, name: clean }, saveState: get().saveState === 'conflict' ? 'conflict' : 'dirty' });
+      schedule();
+    },
+
+    save: async () => {
+      window.clearTimeout(timer);
+      while (saving) await saving; // 几处同时来存时排队，后面的会看到已经存好
+      const { project, history, saveState } = get();
+      if (!project || !history || saveState === 'saved' || saveState === 'conflict') return;
+      const document = history.present, name = pendingName, id = project.project_id;
+      set({ saveState: 'saving' });
+      saving = live2dApi.save(id, { revision: project.revision, document, ...(name ? { name } : {}) }).then(summary => {
+        const now = get();
+        if (now.project?.project_id !== id) return;
+        if (pendingName === name) pendingName = null;
+        const clean = now.history?.present === document && pendingName === null;
+        set({ project: { ...now.project, revision: summary.revision, part_count: summary.part_count, updated_at: summary.updated_at }, saveState: clean ? 'saved' : 'dirty' });
+        if (!clean) schedule();
+      }, (error: { status?: number }) => {
+        if (get().project?.project_id === id) set({ saveState: error?.status === 409 ? 'conflict' : 'failed' });
+      }).finally(() => { saving = null; });
+      await saving;
+    },
+
+    select: selected => set({ selected }),
+    setField: field => set({ field }),
+    setTool: tool => set(tool === 'mesh' ? { tool, playing: false } : { tool }),
+    setOverride: (channel, values) => set({ overrides: { ...get().overrides, [channel]: values }, playing: false }),
+    setOverrides: values => set({ overrides: { ...get().overrides, ...values }, playing: false }),
+    clearOverrides: channel => {
+      if (channel === undefined) { set({ overrides: {} }); return; }
+      const overrides = { ...get().overrides };
+      delete overrides[channel];
+      set({ overrides });
+    },
+    // 网格模式停在原图姿势，一播放就回到选择
+    setPlaying: playing => set(playing && get().tool === 'mesh' ? { playing, tool: 'select' } : { playing }),
+    setSpeed: speed => set({ speed }),
+    setLoop: loop => set({ loop }),
+    setActive: actionId => {
+      const history = get().history;
+      if (!history || history.present.active === actionId || !history.present.actions.some(action => action.id === actionId)) return;
+      clock.set({ time: 0, values: {} });
+      set({ overrides: {} });
+      changed({ ...history, present: { ...history.present, active: actionId } });
+    },
+    toggle: key => set({ [key]: !get()[key] }),
+    setBackdrop: backdrop => set({ backdrop }),
+  };
+});
+
+export const currentDocument = () => useStudio.getState().history?.present ?? null;
+export const useDocument = () => useStudio(state => state.history?.present ?? null);
+export function currentAction(): Action | null {
+  const document = currentDocument();
+  return document ? findAction(document.actions, document.active) : null;
+}
+
+/** 页面打开时看一次链接。 */
+export function openLinkedStudio(): void {
+  const link = readStudioLink(window.location.href);
+  if (link.jobId) void useStudio.getState().openJob(link.jobId);
+  else if (link.open) useStudio.getState().openStudio(link.projectId);
+}
+
+let originals: { id: string; document: Promise<StudioDocument> } | null = null;
+
+/** 导入时的样子，“恢复原样”用。同一个工程只取一次。 */
+export function loadOriginal(): Promise<StudioDocument> {
+  const id = useStudio.getState().project?.project_id;
+  if (!id) return Promise.reject(new Error('没有打开工程'));
+  if (originals?.id !== id) {
+    const document = live2dApi.original(id).then(result => result.document);
+    originals = { id, document };
+    document.catch(() => { if (originals?.id === id) originals = null; });
+  }
+  return originals!.document;
+}

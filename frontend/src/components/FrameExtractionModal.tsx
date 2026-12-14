@@ -2073,6 +2073,60 @@ export function ImageEditorModal({ open, imageUrl, onClose, onSaved }: ImageEdit
   );
 }
 
+export interface CanvasUnderlay {
+  url: string;
+  /** 相对画布左上角的位置和大小，单位是画布像素。 */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+interface PartPainterModalProps {
+  open: boolean;
+  imageUrl: string;
+  label: string;
+  underlay?: CanvasUnderlay;
+  /** 画笔的初始颜色。 */
+  ink?: string;
+  onClose: () => void;
+  /** 存好以后返回新贴图的地址。 */
+  onSave: (image: string) => Promise<{ image_url: string; width: number; height: number }>;
+}
+
+const PART_TOOLS: CanvasTool[] = ['brush', 'eraser', 'fill', 'replace', 'soften'];
+
+/** Live2D Studio 的部件画板：同一个编辑器，只留不改变尺寸的工具，底下垫着原图。 */
+export function PartPainterModal({ open, imageUrl, label, underlay, ink, onClose, onSave }: PartPainterModalProps) {
+  const backgroundOptions = useBackgroundOptions();
+  const frame = useMemo<VideoSpriteFrame>(() => ({
+    id: `part-${imageUrl}`, index: 0, sourceUrl: imageUrl, included: true, time: null, width: 0, height: 0, sourceWidth: 0, sourceHeight: 0, markers: [],
+  }), [imageUrl]);
+  return (
+    <FrameCanvasEditor
+      key={frame.id}
+      frame={frame}
+      previewId={null}
+      open={open}
+      backgroundOptions={backgroundOptions}
+      backgroundLoading={false}
+      worksetLoading={false}
+      worksetFrameCount={1}
+      showBatchActions={false}
+      title="部件画板"
+      contextLabel={label}
+      tools={PART_TOOLS}
+      underlay={underlay}
+      initialColor={ink}
+      saveImage={onSave}
+      onClose={onClose}
+      onSaved={() => undefined}
+      onApplyEditsWorkset={async () => false}
+      onRestoreBackgroundWorkset={() => undefined}
+    />
+  );
+}
+
 async function loadImageVector(url: string): Promise<number[]> {
   const image = await new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new window.Image();
@@ -2118,6 +2172,14 @@ interface FrameCanvasEditorProps {
   onRestoreBackgroundWorkset: () => void;
   showBatchActions?: boolean;
   contextLabel?: string;
+  title?: string;
+  /** 只显示这些工具；不写就全部显示。 */
+  tools?: CanvasTool[];
+  /** 垫在画布下面的参考图。 */
+  underlay?: CanvasUnderlay;
+  initialColor?: string;
+  /** 换一个地方保存；不写就存成编辑后的帧。 */
+  saveImage?: (image: string) => Promise<{ image_url: string; width: number; height: number }>;
 }
 
 function FrameCanvasEditor({
@@ -2135,7 +2197,13 @@ function FrameCanvasEditor({
   onRestoreBackgroundWorkset,
   showBatchActions = true,
   contextLabel,
+  title = '图片编辑',
+  tools,
+  underlay,
+  initialColor = '#ffffff',
+  saveImage,
 }: FrameCanvasEditorProps) {
+  const [underlayVisible, setUnderlayVisible] = useState(true);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const strokeCanvasRef = useRef<HTMLCanvasElement>(null);
   const initialCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -2178,11 +2246,11 @@ function FrameCanvasEditor({
   const lastDrawPointRef = useRef<{ x: number; y: number } | null>(null);
   const upscaleMethodRef = useRef<ImageUpscaleMethodId>('realesrgan_anime');
   const upscaleScaleRef = useRef<2 | 4>(2);
-  const [tool, setTool] = useState<CanvasTool>('replace');
+  const [tool, setTool] = useState<CanvasTool>(tools?.[0] ?? 'replace');
   const [cropRect, setCropRect] = useState<FrameRect | null>(null);
   const [cropRatio, setCropRatio] = useState('free');
   const [cropAspect, setCropAspect] = useState<number | null>(null);
-  const [color, setColor] = useState('#ffffff');
+  const [color, setColor] = useState(initialColor);
   const [replaceWithTransparency, setReplaceWithTransparency] = useState(true);
   const [eraserMode, setEraserMode] = useState<EraserMode>('restore');
   const [replaceMatchMode, setReplaceMatchMode] = useState<TransparentReplaceMatchMode>(DEFAULT_TRANSPARENT_REPLACE_MATCH_MODE);
@@ -3164,7 +3232,7 @@ function FrameCanvasEditor({
     setSaving(true);
     try {
       const image = canvas.toDataURL('image/png');
-      const res = await apiService.saveEditedVideoFrame({ image, base_frame_url: baseUrl, preview_id: previewId ?? undefined });
+      const res = await (saveImage ? saveImage(image) : apiService.saveEditedVideoFrame({ image, base_frame_url: baseUrl, preview_id: previewId ?? undefined }));
       if (loadId !== imageLoadIdRef.current) return;
       recipeRef.current.markSaved();
       savedImageUrlRef.current = res.image_url;
@@ -3197,7 +3265,7 @@ function FrameCanvasEditor({
       onCancel={() => { if (!editorBusy) requestClose(); }}
       title={(
         <div className="frame-canvas-editor-title">
-          <span>图片编辑</span>
+          <span>{title}</span>
           <small>
             {[contextLabel ?? `帧 ${frameLabel}`, canvasSize.width && canvasSize.height ? `${canvasSize.width}×${canvasSize.height}` : null, frame.time == null ? null : formatTimestamp(frame.time)].filter(Boolean).join(' · ')}
           </small>
@@ -3244,10 +3312,11 @@ function FrameCanvasEditor({
                 { label: '背景处理', value: 'background' },
                 { label: '边缘柔化', value: 'soften' },
                 { label: '放大增强', value: 'upscale' },
-              ]}
+              ].filter(option => !tools || tools.includes(option.value as CanvasTool))}
             />
             <div className="frame-canvas-history-actions">
-              <Button size="small" disabled={!editorInteractive || tool === 'crop'} onClick={() => applyGeometry({ type: 'flip-horizontal' })}>左右翻转</Button>
+              {underlay && <Checkbox checked={underlayVisible} onChange={event => setUnderlayVisible(event.target.checked)}>垫原图</Checkbox>}
+              {!tools && <Button size="small" disabled={!editorInteractive || tool === 'crop'} onClick={() => applyGeometry({ type: 'flip-horizontal' })}>左右翻转</Button>}
               <Button size="small" title="撤销 (Ctrl/Cmd+Z)" disabled={!editorInteractive} onClick={undo}>撤销</Button>
               <Button size="small" title="重做 (Ctrl/Cmd+Shift+Z 或 Ctrl/Cmd+Y)" disabled={!editorInteractive} onClick={redo}>重做</Button>
               <Button size="small" disabled={!editorInteractive} onClick={requestImageLoad}>还原</Button>
@@ -3275,6 +3344,12 @@ function FrameCanvasEditor({
                   height: `${canvasSize.height * zoom}px`,
                 }}
               >
+                {underlay && underlayVisible && (
+                  <img
+                    className="frame-canvas-underlay" src={underlay.url} alt="" aria-hidden="true" draggable={false}
+                    style={{ left: underlay.left * zoom, top: underlay.top * zoom, width: underlay.width * zoom, height: underlay.height * zoom }}
+                  />
+                )}
                 <canvas
                   ref={canvasRef}
                   onPointerDown={onPointerDown}

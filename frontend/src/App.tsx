@@ -11,15 +11,20 @@ import { useAppStore } from './stores/appStore';
 import { isLoggedIn, watchAccessToken } from './utils/helpers';
 import { useGenerationConnection } from './features/generation/useGenerationConnection';
 import ReviewGateBar from './features/agent/ReviewGateBar';
+import JobNotices from './features/live2d/create/JobNotices';
+import { useJobs } from './features/live2d/create/jobStore';
+import { openLinkedStudio, useStudio } from './features/live2d/store';
 import './App.css';
 
 const ResultGrid = lazy(() => import('./components/ResultGrid'));
+const Live2DStudio = lazy(() => import('./features/live2d/Live2DStudio'));
 
 function AppContent() {
   const chatHistory = useAppStore(state => state.chatHistory);
   const [isDark, setIsDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
   const [messageApi, contextHolder] = message.useMessage();
   const [forceLoginOpen, setForceLoginOpen] = useState(!isLoggedIn());
+  const studioOpen = useStudio(state => state.open);
 
   useGenerationConnection(messageApi);
 
@@ -47,7 +52,11 @@ function AppContent() {
     setForceLoginOpen(true);
     wsManager.disconnect();
     useAppStore.getState().reset();
+    useJobs.getState().reset();
   }, apiService.refreshLogin), []);
+
+  // 链接里带 ?live2d= 时直接打开 Studio
+  useEffect(() => { if (isLoggedIn()) openLinkedStudio(); }, []);
 
   const controlSelectedColor = isDark ? '#6ea8fe' : '#2563eb';
   const controlSelectedHoverColor = isDark ? '#8bb9ff' : '#1d4ed8';
@@ -102,6 +111,7 @@ function AppContent() {
     >
       <AntApp>
         {contextHolder}
+        <JobNotices />
         <LoginModal
           open={forceLoginOpen}
           onClose={() => {}}
@@ -109,9 +119,9 @@ function AppContent() {
           closable={false}
         />
         <Layout
-          className={`app-layout ${isDark ? 'dark-mode' : 'light-mode'}`}
-          inert={forceLoginOpen}
-          aria-hidden={forceLoginOpen}
+          className={`app-layout ${isDark ? 'dark-mode' : 'light-mode'} ${studioOpen ? 'is-behind-studio' : ''}`}
+          inert={forceLoginOpen || studioOpen}
+          aria-hidden={forceLoginOpen || studioOpen}
         >
           <StatusBar />
 
@@ -144,6 +154,11 @@ function AppContent() {
             </div>
           </div>
         </Layout>
+        {studioOpen && !forceLoginOpen && (
+          <Suspense fallback={<div className="lazy-component-loading" role="status">正在打开 Live2D Studio...</div>}>
+            <Live2DStudio />
+          </Suspense>
+        )}
       </AntApp>
     </ConfigProvider>
   );

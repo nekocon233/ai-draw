@@ -1,0 +1,6 @@
+{
+  "name": "live2d-worker",
+  "private": true,
+  "description": "制作服务用来渲染角色的无头浏览器驱动，由 install.sh 装到仓库外面",
+  "dependencies": { "playwright-core": "1.66.0" }
+}

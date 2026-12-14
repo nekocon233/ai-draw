@@ -18,6 +18,8 @@ import { useShallow } from 'zustand/react/shallow';
 import type { ChatSession, ChatSessionGroup } from '../types/models';
 import { buildSessionSections, type SessionSection } from '../utils/sessionGroups';
 import { AccountMenu } from './StatusBar';
+import { StudioIcon } from '../features/live2d/icons';
+import { useStudio } from '../features/live2d/store';
 import './ChatSessionSidebar.css';
 
 function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
@@ -425,6 +427,12 @@ export default function ChatSessionSidebar() {
             <Button className="new-chat-button create-group-button" type="text" icon={<FolderAddOutlined />}
               disabled={busy} onClick={() => openNameDialog('new')} aria-label="新建分组">
               <span className="new-chat-label">新建分组</span>
+            </Button>
+          </Tooltip>
+          <Tooltip title={sidebarCollapsed && !isMobileOpen ? 'Live2D Studio' : undefined} placement="right">
+            <Button className="new-chat-button create-group-button" type="text" icon={<StudioIcon />}
+              onClick={() => useStudio.getState().openStudio()} aria-label="Live2D Studio">
+              <span className="new-chat-label">Live2D Studio</span>
             </Button>
           </Tooltip>
         </header>

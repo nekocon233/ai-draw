@@ -97,6 +97,12 @@
   position: relative;
 }
 
+/* Studio 盖在上面时聊天页不可见，但保留布局和滚动位置 */
+.app-layout.is-behind-studio,
+.app-layout.is-behind-studio * {
+  visibility: hidden !important;
+}
+
 .lazy-component-loading {
   position: fixed;
   right: 20px;

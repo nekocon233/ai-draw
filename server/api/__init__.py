@@ -9,6 +9,8 @@ from server.api import media, prompt, service
 from server.api.user import router as user_router
 from server.api.session import router as session_router
 from server.api.agent import router as agent_router
+from server.api.live2d import router as live2d_router
+from server.api.live2d_jobs import router as live2d_jobs_router
 
 # 创建主路由
 router = APIRouter()
@@ -20,5 +22,7 @@ router.include_router(service.router)
 router.include_router(user_router)
 router.include_router(session_router)
 router.include_router(agent_router)
+router.include_router(live2d_router)
+router.include_router(live2d_jobs_router)
 
 __all__ = ['router']

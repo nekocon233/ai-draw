@@ -183,6 +183,20 @@
 - `uploads/` is shared with Caddy and exposed under `/uploads` without per-request authorization.
 - The `huggingface-cache` volume persists downloaded model weights across deployments.
 
+## Live2D Studio
+
+- Turns a character picture into a raster mesh-rig character and edits its parts, parameters and motion; see `docs/live2d_studio.md` and the data format in `docs/live2d_format.md` (both Chinese). Entry points: the sidebar button, `Live2D` on chat images, and `?live2d=<project_id or job_id>`. Output is not official Live2D (`.moc3`).
+- One engine file, `frontend/src/features/live2d/engine/engine.js`: a plain script that sets `globalThis.MeshPlayer`. The Studio, exported pages and AI build jobs all use it, so keep it free of module syntax and dependencies. Old data must keep rendering pixel-identically. Without WebGL2 it falls back to a software rasterizer that shares the deformation code.
+- `server/live2d/schema.py` validates projects with the standard library only, because it also runs on the host outside the backend image (`python3 server/live2d/schema.py <folder>`).
+- `server/api/live2d.py` (`/api/live2d`, authenticated, owner-only) reads and writes `live2d_projects` (created by `create_all()`): `document` is the current state, `original` the imported one. Saves carry `revision` and return 409 on conflicts.
+- Project files live in `uploads/live2d/{uid}/{project_id}/`, textures named by content hash. `live2d` is deliberately not in `USER_SCOPED_ROOTS`, so chat media cleanup never touches project files; `server/live2d/store.py` owns their cleanup.
+- Slider changes are temporary `overrides` until the user adds a keyframe. Canvas posing (`rigDrag.ts`) needs `handles` in the character data. PSD round trips match layers by the `[part id]` suffix in the layer name.
+- The playhead (`clock.ts`) changes every frame and stays out of React state; sliders and the timeline subscribe and write to the DOM. Edits go through `edit()` in `store.ts` and must reuse unchanged references, because the engine compares references to decide what to rebuild.
+- Exports: the browser renders the frames with a second player and uploads them in batches (`/projects/{id}/renders`, `server/live2d/export.py`); PNG, PSD and the web bundle are made entirely in the browser.
+- Automatic creation uses `live2d_jobs` (created by `create_all()`; states in `server/live2d/jobs.py`, routes in `server/api/live2d_jobs.py`): the backend plans with the Codex vision client, the user reviews the plan and the layers, and the host worker splits, redraws and builds. Job pictures live in `uploads/live2d/{uid}/{job_id}/`. Changes are pushed as the private `live2d_job` event with a summary only. These routes are async: never hold a job row lock across an `await`, or the worker's progress requests block the event loop and freeze the whole backend (SQLite tests cannot show this; `test_files_are_handled_without_holding_the_job_row` guards it).
+- The host worker `tools/live2d_worker/` (systemd unit `live2d-worker`, data in `/opt/live2d-worker`) claims jobs with the `aidraw` CLI's token, so only that account gets automatic creation (`enabled` in `GET /api/live2d/jobs`). It is not in the Docker image, and a web deployment does not update it: rerun `install.sh` after changing it, the engine, the schema or the format document.
+- AI runs are isolated: a Codex permission profile or bwrap limits files to the job folder plus the tools, and a systemd scope blocks local and LAN addresses. Never hand the AI credentials or wider paths. Known gap: agy needs its login to run, so `~/.gemini` is mounted in its sandbox and its commands can read the login and other Antigravity conversations (Codex commands cannot read theirs). Results are re-checked with the worker's own copy of the kit, not the copy the AI could change.
+
 ## Agent Bridge
 
 - Lets command-line agents drive ai-draw under the user's own account; see `docs/agent_bridge.md` (Chinese). Everything is additive: new tables are created by `create_all()`, no new settings.
@@ -227,6 +241,7 @@
 - There is currently no CI workflow, backend formatter, backend linter, or backend type-check configuration.
 - Report pre-existing lint/test failures accurately; do not fix unrelated backlog unless requested.
 - Backend tests in the deploy image (tests are not copied into it): `docker run --rm --network none -v /opt/ai-draw:/src -w /src -e PYTHONDONTWRITEBYTECODE=1 ai-draw-ai-draw-backend:latest python -B -m unittest discover -s tests -p "test_*.py"`.
+- Live2D worker (needs its own venv, see `install.sh`): `/opt/live2d-worker/venv/bin/python -B -m unittest discover -s tools/live2d_worker/tests`.
 - Agent CLI and skill scripts (host Python): `python3 -B -m unittest discover -s tools/aidraw/tests` and `python3 -B -m unittest discover -s skills/aidraw/scripts/tests`.
 
 ## Common Change Guides
@@ -265,3 +280,4 @@
 - `tests/` and `frontend/tests/`: current unit tests.
 - `server/agent_bridge/`, `server/api/agent.py`, `frontend/src/features/agent/`: agent bridge (tokens, uploads, posted rounds, review gates).
 - `tools/aidraw/` and `skills/aidraw/`: the `aidraw` CLI and the agent skill that uses it.
+- `server/live2d/`, `server/api/live2d*.py`, `frontend/src/features/live2d/`, `tools/live2d_worker/`: Live2D Studio and its host worker.

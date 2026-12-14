@@ -228,3 +228,54 @@ class ReviewGate(Base):
     created_at = Column(DateTime, default=datetime.now, nullable=False)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
     submitted_at = Column(DateTime, nullable=True)
+
+
+class Live2DProject(Base):
+    """Live2D Studio 工程：角色数据和动作存 JSON，贴图按内容命名放在 uploads/live2d/{用户}/{工程}/"""
+    __tablename__ = "live2d_projects"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(String(40), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    revision = Column(Integer, nullable=False, default=1)  # 每次保存加 1，用来发现两处同时修改
+    part_count = Column(Integer, nullable=False, default=0)
+    document = Column(JSON, nullable=False)  # {character, actions, active}
+    original = Column(JSON, nullable=False)  # 导入时的样子，“恢复原样”用
+    source_file = Column(String(120), nullable=True)  # 工程目录里的原图
+    thumbnail = Column(String(120), nullable=True)  # 工程目录里的缩略图
+    # 从聊天结果新建时记下来源，导出时可以回填；来源删了工程照常可用
+    source_session_id = Column(String(50), nullable=True)
+    source_message_id = Column(String(50), nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False, index=True)
+
+
+class Live2DJob(Base):
+    """从图片做成 Live2D 工程的任务，以及重画单个部件的任务。重活由主机上的制作服务领走（tools/live2d_worker）"""
+    __tablename__ = "live2d_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(String(40), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = Column(String(16), nullable=False, default="create")  # create / redraw
+    name = Column(String(80), nullable=False)
+    # planning 正在列清单 / review 等用户 / queued 等制作服务 / running 正在做 / done / failed
+    status = Column(String(16), nullable=False, default="planning", index=True)
+    stage = Column(String(16), nullable=False, default="plan")  # plan / split / build / redraw
+    project_id = Column(String(40), nullable=True, index=True)  # 做好的工程，或要重画部件的工程
+    source_file = Column(String(120), nullable=False)  # 任务目录里的原图
+    source_session_id = Column(String(50), nullable=True)
+    source_message_id = Column(String(50), nullable=True)
+    plan = Column(JSON, nullable=True)  # 清单，见 server/live2d/planner.py
+    options = Column(JSON, nullable=True)  # 拆层方式、由谁制作、余额上限、这次只画哪几张
+    layers = Column(JSON, nullable=True)  # 拆好的图层和补画图
+    progress = Column(JSON, nullable=True)  # {text, percent, notes, usage}
+    report = Column(JSON, nullable=True)  # 做完后的自动检查
+    error = Column(Text, nullable=True)
+    stop_requested = Column(Boolean, nullable=False, default=False)
+    worker = Column(String(80), nullable=True)
+    heartbeat_at = Column(DateTime, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False, index=True)

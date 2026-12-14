@@ -28,6 +28,9 @@ import RoundNavigator from './RoundNavigator';
 import GatePickToggle from '../features/agent/GatePickToggle';
 import { AgentPostText, AgentQuestionBubble, GateAnswerBubble } from '../features/agent/AgentBubbles';
 import { agentBubbleKind, agentPostText, sourceMessageId } from '../features/agent/bubbles';
+import { useJobs } from '../features/live2d/create/jobStore';
+import { StudioIcon } from '../features/live2d/icons';
+import { useStudio } from '../features/live2d/store';
 import './ResultGrid.css';
 
 const loadFrameEditors = () => import('./FrameExtractionModal');
@@ -68,6 +71,7 @@ function normalizeEditReferences(content: string, images: EditReferences, mentio
 }
 
 export default function ResultGrid() {
+  const live2dEnabled = useJobs(state => state.enabled);
   const composerReady = useAppStore(state => state.sessionConfigStatus !== 'loading' && state.sessionConfigStatus !== 'error'
     && (!state.currentSessionId || state.composerSessionId === state.currentSessionId));
   const { chatHistory, currentSessionId, currentWorkflow, availableWorkflows, isGenerating, currentGeneratingMessageId, hasEarlierMessages, isLoadingEarlierMessages, loadEarlierMessages, deleteChatMessage, deleteChatMedia, editAndRegenerateMessage, appendChatMedia, scrollToLatestRequest } = useAppStore(useShallow(state => ({
@@ -1279,6 +1283,17 @@ export default function ResultGrid() {
                                   onClick={() => setImageEditor({ messageId: message.id, imageUrl: image })}
                                 >
                                   编辑
+                                </Button>
+                              )}
+                              {live2dEnabled && !video && !failed && !stripImage && /^\/uploads\/.+\.(png|jpe?g|webp)$/i.test(image) && (
+                                <Button
+                                  type="text"
+                                  size="small"
+                                  icon={<StudioIcon />}
+                                  aria-label={`用第 ${imgIndex + 1} 个结果做 Live2D 角色`}
+                                  onClick={() => void useStudio.getState().createFrom({ preview: image, url: image, messageId: message.id })}
+                                >
+                                  Live2D
                                 </Button>
                               )}
                               <Popconfirm

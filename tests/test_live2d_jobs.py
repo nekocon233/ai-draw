@@ -1,0 +1,432 @@
+"""从图片新建：清单整理、任务状态、制作服务领任务、断线处理和归属隔离。"""
+import io
+import json
+import unittest
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+from agent_bridge_support import add_round
+from server.database import get_db
+from server.live2d import jobs, store
+from server.live2d.planner import EXAMPLE, PlanError, make_plan, normalize_plan, parse_reply
+from server.models import Live2DJob
+from test_live2d import Live2DCase, bundle, png
+from utils.llm import LLMServiceUnavailable
+
+
+def picture(size=(768, 1024), background=(255, 255, 255), fmt='PNG'):
+    image = Image.new('RGB', size, background)
+    image.paste((40, 60, 90), (size[0] // 4, size[1] // 4, size[0] // 2, size[1] // 2))
+    buffer = io.BytesIO()
+    image.save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+class PlannerTests(unittest.TestCase):
+    def test_example_survives_normalizing(self):
+        plan = normalize_plan(EXAMPLE)
+        self.assertEqual([image['id'] for image in plan['images']], ['fox_ears', 'legs', 'sword', 'face'])
+        self.assertEqual(plan['images'][0]['labels'], ['左狐耳', '右狐耳'])
+        self.assertEqual(normalize_plan(plan), plan)  # 用户保存过的再整理一遍也不变
+
+    def test_gaps_are_filled_and_junk_is_dropped(self):
+        plan = normalize_plan({'images': [
+            {'id': '左 手', 'title': '左手', 'draw': '一只手', 'split': 'pair', 'engine': 'seethrough', 'seethrough': ['ghost'], 'z': 'x'},
+            {'id': 'hand', 'title': '手', 'draw': '一只手', 'seethrough': ['handwear-l', 'handwear-l'], 'engine': 'seethrough'}, {'id': 'hand', 'title': '手', 'draw': '又一只手'}, {'title': '没有内容'}, 'x', None,
+        ], 'hints': 'x', 'story': [{'text': '呼吸'}, {'time': '1 秒'}, 4]})
+        first, second, third = plan['images']
+        self.assertEqual((first['id'], first['labels'], first['engine'], first['z']), ('part', ['左左手', '右左手'], 'nanobanana', 5.0))
+        self.assertEqual((second['seethrough'], second['engine'], second['z']), (['handwear-l'], 'seethrough', 6.1))
+        self.assertEqual(third['id'], 'hand_2')
+        self.assertEqual((plan['hints'], plan['story']), ([], [{'time': '', 'text': '呼吸'}]))
+        for value in (None, [], {}, {'images': []}, {'images': [{}]}, {'images': 'x'}):
+            with self.assertRaises(PlanError):
+                normalize_plan(value)
+
+    def test_reply_is_found_inside_other_text_and_retried_once(self):
+        text = '好的：\n```json\n' + json.dumps(EXAMPLE, ensure_ascii=False) + '\n```'
+        self.assertEqual(parse_reply(text)['name'], '狐耳忍者')
+        replies = iter(['抱歉', text])
+        calls = []
+        model = SimpleNamespace(complete=lambda prompt, **options: calls.append((prompt, options)) or next(replies))
+        self.assertEqual(make_plan('data:image/png;base64,AA==', '想要跳舞', model)['name'], '狐耳忍者')
+        self.assertEqual(len(calls), 2)
+        self.assertIn('想要跳舞', calls[0][0])
+        broken = SimpleNamespace(complete=lambda *_, **__: '{"images": [')
+        with self.assertRaises(PlanError):
+            make_plan('data:image/png;base64,AA==', '', broken)
+
+
+class Live2DJobTests(Live2DCase):
+    routers = ('live2d', 'live2d_jobs')
+
+    def setUp(self):
+        super().setUp()
+        jobs._presence.clear()
+        for target in ('server.live2d.jobs.get_file_storage', 'server.api.live2d_jobs.get_file_storage'):
+            patcher = patch(target, return_value=self.storage)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.plan = normalize_plan(EXAMPLE)
+        planner = patch('server.api.live2d_jobs.make_plan', side_effect=lambda image, wish='': json.loads(json.dumps(self.plan)))
+        self.make_plan = planner.start()
+        self.addCleanup(planner.stop)
+
+    def post(self, path, body=None, **options):
+        return self.client.post(f'/api/live2d{path}', json=body, **options)
+
+    def get(self, path):
+        return self.client.get(f'/api/live2d{path}').json()
+
+    def create(self, data=None, **form):
+        response = self.client.post('/api/live2d/jobs', files={'file': ('a.png', data or picture(), 'image/png')}, data=form)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()['job_id']
+
+    def claim(self, accept=('split', 'build', 'redraw'), worker='host', **options):
+        response = self.post('/worker/claim', {'worker': worker, 'accept': list(accept), 'abilities': {'astra': True}, 'wait': 0, **options})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()['job']
+
+    def upload(self, data, **form):
+        return self.client.post('/api/live2d/projects/import', files={'file': ('a.zip', data, 'application/zip')}, data=form)
+
+    def split(self, job_id, **options):
+        """走到“看拆层结果”这一步。"""
+        self.claim()
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'split', **options}).status_code, 200)
+        self.assertEqual(self.claim()['job_id'], job_id)
+        file = self.client.post(f'/api/live2d/worker/jobs/{job_id}/files', files={'file': ('x.png', png((768, 1024)))}, data={'path': 'layers/sword.png'}).json()['file']
+        layers = {'layers': [{'name': 'sword', 'item': 'sword', 'label': '弯刀', 'z': 5.6, 'engine': 'nanobanana', 'file': file, 'check': {'ok': True}}]}
+        self.assertEqual(self.post(f'/worker/jobs/{job_id}/release', {'layers': layers}).status_code, 200)
+        return file
+
+    # ---------------------------------------------------------------- 新建和清单
+    def test_upload_becomes_a_reviewable_plan(self):
+        job = self.get(f"/jobs/{self.create(wish='打喷嚏')}")
+        self.assertEqual((job['status'], job['stage'], job['name'], job['error']), ('review', 'plan', '狐耳忍者', None))
+        self.assertEqual(job['options']['wish'], '打喷嚏')
+        self.assertFalse(job['options']['cutout'])
+        self.assertEqual(self.make_plan.call_args.args[1], '打喷嚏')
+        self.assertEqual([event.value['status'] for event in self.events if event.field == 'live2d_job'], ['planning', 'review'])
+        self.assertEqual(self.get('/jobs')['jobs'][0]['job_id'], job['job_id'])
+
+    def test_large_pictures_shrink_and_coloured_backgrounds_are_cut_out(self):
+        with patch('server.api.live2d_jobs.apply_background_removal', side_effect=lambda frames, options: [frame.resize(frame.size) for frame in frames]) as cut:
+            job = self.get(f"/jobs/{self.create(picture((1500, 2000), (90, 160, 90), 'JPEG'))}")
+        self.assertEqual(cut.call_count, 1)
+        self.assertIn('自动抠掉背景', job['plan']['problems'][0])
+        with Image.open(self.folder(job['job_id']) / job['source_image'].rsplit('/', 1)[-1]) as image:
+            self.assertEqual((image.size, image.getextrema()[3]), ((960, 1280), (255, 255)))
+
+    def test_unusable_pictures_are_refused_without_leftovers(self):
+        for data, text in ((picture((300, 400)), '太小'), (picture((2000, 400)), '太长或太宽'), (b'GIF89a', '打不开')):
+            response = self.client.post('/api/live2d/jobs', files={'file': ('a.png', data, 'image/png')})
+            self.assertEqual((response.status_code, text in response.json()['detail']), (422, True), response.text)
+        self.assertEqual(self.get('/jobs')['jobs'], [])
+        self.assertEqual([path for path in (self.storage.upload_dir / 'live2d').rglob('*') if path.is_file()], [])
+
+    def test_chat_results_can_be_used_only_by_their_owner(self):
+        (self.storage.upload_dir / 'generated/1').mkdir(parents=True)
+        (self.storage.upload_dir / 'generated/1/a.png').write_bytes(picture())
+        add_round(self.sessions, 'session-a', 1, 'msg-a', ['/uploads/generated/1/a.png'], create_session=True)
+        response = self.client.post('/api/live2d/jobs', data={'url': '/uploads/generated/1/a.png', 'message_id': 'msg-a-reply'})
+        self.assertEqual(response.status_code, 200, response.text)
+        with self.sessions() as db:
+            self.assertEqual(db.query(Live2DJob).one().source_message_id, 'msg-a-reply')
+        self.user = 2
+        self.assertEqual(self.client.post('/api/live2d/jobs', data={'url': '/uploads/generated/1/a.png'}).status_code, 403)
+        for url in ('', 'https://example.com/a.png', '/uploads/../.env'):
+            self.assertEqual(self.client.post('/api/live2d/jobs', data={'url': url}).status_code, 403)
+
+    def test_failed_planning_can_be_repeated(self):
+        self.make_plan.side_effect = LLMServiceUnavailable('down')
+        job_id = self.create()
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['status'], '没有回应' in job['error']), ('failed', True))
+        self.make_plan.side_effect = RuntimeError('别的错')
+        self.post(f'/jobs/{job_id}/plan', {'wish': ''})
+        self.assertIn('重新列一次', self.get(f'/jobs/{job_id}')['error'])
+        self.make_plan.side_effect = lambda image, wish='': self.plan
+        self.post(f'/jobs/{job_id}/plan', {'wish': '转圈'})
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['status'], job['error'], job['options']['wish']), ('review', None, '转圈'))
+
+    def test_edits_are_cleaned_and_only_allowed_in_review(self):
+        job_id = self.create()
+        plan = {**self.plan, 'images': self.plan['images'][:2] + [{'title': '坏的'}]}
+        saved = self.client.put(f'/api/live2d/jobs/{job_id}', json={'name': ' 新名 ', 'plan': plan, 'options': {'mode': 'nanobanana', 'agent': 'evil', 'effort': 'ultra', 'model': 'evil', 'credits': 99999, 'only': ['x'], 'chat_session': 'x'}}).json()
+        self.assertEqual((saved['name'], len(saved['plan']['images'])), ('新名', 3))  # 没写完的先留着，开始时再检查
+        self.assertEqual({key: saved['options'].get(key) for key in ('mode', 'agent', 'effort', 'model', 'credits', 'only', 'chat_session')}, {'mode': 'nanobanana', 'agent': 'astra', 'effort': None, 'model': None, 'credits': 3000, 'only': None, 'chat_session': None})
+        self.assertEqual(self.client.put(f'/api/live2d/jobs/{job_id}', json={'plan': {'images': []}}).status_code, 422)
+        self.claim()
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split', 'plan': self.plan})
+        self.assertEqual(self.client.put(f'/api/live2d/jobs/{job_id}', json={'name': 'x'}).status_code, 409)
+
+    # ---------------------------------------------------------------- 制作服务
+    def test_work_needs_a_worker_online(self):
+        job_id = self.create()
+        state = self.get('/jobs')
+        self.assertEqual((state['worker']['online'], state['enabled']), (False, True))  # 有过任务，按钮还在
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'split'}).status_code, 503)
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.get('/jobs')['worker'], {'online': True, 'worker': 'host', 'abilities': {'astra': True}})
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'build'}).status_code, 422)  # 还没拆层
+
+    def test_split_round_trip(self):
+        job_id = self.create()
+        file = self.split(job_id, options={'mode': 'mixed'})
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['status'], job['stage'], job['layers']['layers'][0]['file']), ('review', 'split', file))
+        self.assertRegex(file, r'^layers/sword-[0-9a-f]{10}\.png$')
+        self.assertTrue((self.folder(job_id) / file).is_file())
+        # 只重画一张，带上说明
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'split', 'only': ['nothing']}).status_code, 422)
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split', 'only': ['sword', 'nothing'], 'notes': {'sword': '刀短一点', 'nothing': 'x'}})
+        claimed = self.claim()
+        self.assertEqual((claimed['options']['only'], claimed['options']['notes']), (['sword'], {'sword': '刀短一点'}))
+        self.assertEqual(self.post(f'/worker/jobs/{job_id}/progress', {'worker': 'host', 'text': '画弯刀', 'percent': 40, 'options': {'chat_session': 'session-x', 'mode': 'evil'}}).json(), {'stop': False})
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['progress']['text'], job['progress']['percent'], job['options']['chat_session'], job['options']['mode']), ('画弯刀', 40, 'session-x', 'mixed'))
+        self.post(f'/worker/jobs/{job_id}/release', {'layers': {'layers': [{'name': 'sword', 'item': 'sword', 'label': '弯刀', 'z': 5.6, 'file': 'new'}], 'extras': [{'id': 'closed', 'file': 'e'}]}})
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual(([layer['file'] for layer in job['layers']['layers']], job['layers']['extras'][0]['id'], job['options']['only']), (['new'], 'closed', None))
+
+    def test_stopping_returns_the_job_to_the_user(self):
+        job_id = self.create()
+        self.claim()
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split'})
+        self.assertEqual((self.post(f'/jobs/{job_id}/stop').json()['status'], self.claim()), ('review', None))  # 还没领走，直接撤回
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split'})
+        self.claim()
+        self.assertTrue(self.post(f'/jobs/{job_id}/stop').json()['stopping'])
+        self.assertEqual(self.client.delete(f'/api/live2d/jobs/{job_id}').status_code, 409)
+        self.assertEqual(self.post(f'/worker/jobs/{job_id}/progress', {'worker': 'host', 'text': 'x'}).json(), {'stop': True})
+        self.post(f'/worker/jobs/{job_id}/release', {'error': '已停止'})
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['status'], job['stage'], job['stopping'], job['error']), ('review', 'plan', False, '已停止'))
+        self.assertEqual(self.client.delete(f'/api/live2d/jobs/{job_id}').json(), {'success': True})
+        self.assertFalse(self.folder(job_id).exists())
+
+    def test_anything_but_a_running_job_can_be_deleted(self):
+        job_id = self.create()
+        self.claim()
+        for status in ('planning', 'review', 'failed', 'queued', 'done'):
+            other = jobs.new_job_id()
+            with self.sessions() as db:
+                db.add(Live2DJob(job_id=other, user_id=1, kind='create', name=status, status=status, stage='plan', source_file='source-a.png', options={}))
+                db.commit()
+            self.assertEqual(self.client.delete(f'/api/live2d/jobs/{other}').json(), {'success': True}, status)
+        self.assertEqual([job['job_id'] for job in self.get('/jobs')['jobs']], [job_id])
+
+    def test_a_job_deleted_while_planning_leaves_nothing_behind(self):
+        deleted = []
+
+        def planning(folder, source, wish, cutout):  # 抠背景要一会儿，用户这时把任务删了，抠好的图之后才写进去
+            with self.sessions() as db:
+                db.query(Live2DJob).filter_by(job_id=folder.name).delete()
+                db.commit()
+            jobs.remove_files(1, folder.name)
+            deleted.append(folder.name)
+            return self.plan, store.store_image(folder, 'source', picture(), jobs.MAX_EDGE)
+
+        with patch('server.api.live2d_jobs._plan_now', side_effect=planning):
+            job_id = self.create()
+        self.assertEqual((deleted, self.get('/jobs')['jobs'], self.folder(job_id).exists()), ([job_id], [], False))
+
+    def test_a_restarted_worker_gets_its_jobs_back(self):
+        drawing, building, stopping = self.create(), self.create(), self.create()
+        self.split(building)
+        self.post(f'/jobs/{drawing}/start', {'stage': 'split'})
+        self.post(f'/jobs/{building}/start', {'stage': 'build'})
+        self.post(f'/jobs/{stopping}/start', {'stage': 'split'})
+        self.assertEqual({self.claim()['job_id'] for _ in range(3)}, {drawing, building, stopping})
+        self.post(f'/jobs/{stopping}/stop')
+        self.assertIsNone(self.claim(['redraw'], worker='another', restarted=True))  # 别的机器重启不影响这些
+        self.assertEqual(self.get(f'/jobs/{drawing}')['status'], 'running')
+        self.assertEqual(self.claim(['build'], restarted=True)['job_id'], building)
+        self.assertEqual(self.get(f'/jobs/{drawing}')['status'], 'queued')
+        job = self.get(f'/jobs/{stopping}')
+        self.assertEqual((job['status'], job['error']), ('review', '已停止'))  # 用户已经按了停止的不再接着做
+
+    def test_silent_workers_lose_their_jobs_and_stuck_plans_fail(self):
+        job_id, stuck = self.create(), self.create()
+        self.claim()
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split'})
+        self.claim()
+        with self.sessions() as db:
+            db.query(Live2DJob).filter(Live2DJob.job_id == job_id).update({'heartbeat_at': datetime.now() - timedelta(seconds=jobs.LOST_SECONDS + 5)})
+            db.query(Live2DJob).filter(Live2DJob.job_id == stuck).update({'status': 'planning', 'updated_at': datetime.now() - timedelta(seconds=jobs.PLANNING_SECONDS + 5)})
+            db.commit()
+        with patch.object(jobs, 'STARTED', datetime.now()):  # 后端刚启动，停着的时候本来就收不到心跳
+            found = {job['job_id']: job for job in self.get('/jobs')['jobs']}
+        self.assertEqual((found[job_id]['status'], found[stuck]['status']), ('running', 'failed'))
+        with patch.object(jobs, 'STARTED', datetime.now() - timedelta(days=1)):
+            found = {job['job_id']: job for job in self.get('/jobs')['jobs']}
+        self.assertEqual(found[job_id]['status'], 'review')
+        # 清单是在后端里列的，后端重启过就一定断了，不用等二十分钟
+        with self.sessions() as db:
+            db.query(Live2DJob).filter(Live2DJob.job_id == stuck).update({'status': 'planning', 'error': None, 'updated_at': datetime.now() - timedelta(seconds=30)})
+            db.commit()
+        with patch.object(jobs, 'STARTED', datetime.now()):
+            self.assertEqual(self.get(f'/jobs/{stuck}')['status'], 'failed')
+        self.assertEqual(self.post(f'/worker/jobs/{job_id}/progress', {'worker': 'host'}).status_code, 409)
+
+    def test_finished_jobs_are_swept_after_a_while(self):
+        old, recent = self.create(), self.create()
+        with self.sessions() as db:
+            db.query(Live2DJob).filter(Live2DJob.job_id == old).update({'status': 'done', 'updated_at': datetime.now() - timedelta(days=jobs.DONE_DAYS + 1)})
+            db.query(Live2DJob).filter(Live2DJob.job_id == recent).update({'status': 'done'})
+            db.commit()
+        self.assertEqual(self.get('/jobs')['jobs'], [])
+        self.assertEqual((self.folder(old).exists(), self.folder(recent).exists()), (False, True))
+
+    def test_delivery_creates_the_project(self):
+        add_round(self.sessions, 'session-a', 1, 'msg-a', ['/uploads/generated/1/a.png'], create_session=True)
+        job_id = self.create()
+        with self.sessions() as db:
+            row = db.query(Live2DJob).one()
+            row.source_session_id, row.source_message_id = 'session-a', 'msg-a-reply'
+            db.commit()
+        self.split(job_id)
+        self.post(f'/jobs/{job_id}/start', {'stage': 'build', 'options': {'agent': 'astra', 'effort': 'xhigh', 'model': 'opus', 'credits': 200}})
+        self.assertEqual(self.claim(['split']), None)
+        options = self.claim(['build'])['options']
+        self.assertEqual((options['credits'], options['effort'], options['model']), (200, 'xhigh', 'opus'))
+        bad = self.client.post(f'/api/live2d/worker/jobs/{job_id}/project', files={'file': ('a.zip', b'x')}, data={'report': '{}'})
+        self.assertEqual((bad.status_code, self.get(f'/jobs/{job_id}')['status']), (415, 'running'))
+        done = self.client.post(f'/api/live2d/worker/jobs/{job_id}/project', files={'file': ('a.zip', bundle())}, data={'report': json.dumps({'ssim': .98})}).json()
+        job, project = self.get(f'/jobs/{job_id}'), self.get(f"/projects/{done['project_id']}")
+        self.assertEqual((job['status'], job['project_id'], job['report']), ('done', done['project_id'], {'ssim': .98}))
+        self.assertEqual((project['name'], project['origin']['message_id']), ('狐耳忍者', 'msg-a-reply'))
+        self.assertEqual(self.get('/jobs')['jobs'], [])
+        # 从工程找得到制作过程，改了图层还能再做一版，原来的工程不动
+        self.assertEqual(self.get(f"/jobs?project_id={done['project_id']}")['made_by'], job_id)
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'build'}).status_code, 200)
+        self.claim(['build'])
+        again = self.client.post(f'/api/live2d/worker/jobs/{job_id}/project', files={'file': ('a.zip', bundle())}, data={'report': '{}'}).json()['project_id']
+        self.assertEqual((again != done['project_id'], self.get(f'/projects/{again}')['name'], self.get(f"/projects/{done['project_id']}")['name']), (True, '狐耳忍者 2', '狐耳忍者'))
+
+    def test_own_layers_must_match_the_picture(self):
+        job_id = self.create()
+        self.split(job_id)
+        url = f'/api/live2d/jobs/{job_id}/layers/sword'
+        self.assertEqual(self.client.post(url, files={'file': ('x.png', png((100, 100)))}).status_code, 422)
+        self.assertEqual(self.client.post(f'{url}x', files={'file': ('x.png', png((768, 1024)))}).status_code, 404)
+        layer = self.client.post(url, files={'file': ('x.png', png((768, 1024), (1, 2, 3, 255)))}).json()['layers']['layers'][0]
+        self.assertEqual((layer['engine'], layer['check'], layer['label']), ('manual', {'ok': True}, '弯刀'))
+        self.assertEqual((layer['box'], layer['size']), ([0, 0, 768, 1024], [768, 1024]))
+
+    def test_redrawing_a_part_offers_a_candidate(self):
+        project = self.upload(bundle(extra={'source.png': picture()})).json()['project_id']
+        self.assertEqual(self.post(f'/projects/{project}/redraw', {'part': 'head'}).status_code, 503)
+        self.claim()
+        self.assertEqual(self.post(f'/projects/{project}/redraw', {'part': 'nobody'}).status_code, 404)
+        job_id = self.post(f'/projects/{project}/redraw', {'part': 'head', 'note': '补全下巴', 'mode': 'whole'}).json()['job_id']
+        claimed = self.claim(['redraw'])
+        self.assertEqual((claimed['job_id'], claimed['project_id'], claimed['options']['part'], claimed['options']['group'], claimed['options']['mode']), (job_id, project, 'head', '头', 'whole'))
+        self.post(f'/worker/jobs/{job_id}/release', {'layers': {'layers': [{'name': 'head', 'item': 'head', 'file': 'layers/a.png', 'rect': [1, 2, 3, 4]}]}})
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['status'], job['stage'], job['layers']['layers'][0]['rect']), ('review', 'redraw', [1, 2, 3, 4]))
+        self.assertEqual(self.get('/jobs')['jobs'], [])  # 重画不混进“新建中”的列表
+        self.assertEqual([(item['job_id'], item['part']) for item in self.get(f'/jobs?project_id={project}')['jobs']], [(job_id, 'head')])
+        self.assertEqual(self.get('/jobs')['redraws'], [])  # 已经画完，不算正在画
+        again = self.post(f'/projects/{project}/redraw', {'part': 'head'}).json()['job_id']
+        self.assertEqual([item['job_id'] for item in self.get('/jobs')['redraws']], [again])
+        self.claim(['redraw'])
+        self.post(f'/worker/jobs/{again}/release', {'error': '没有画出来'})
+        self.assertEqual((self.get(f'/jobs/{again}')['status'], self.get(f'/jobs/{again}')['error']), ('failed', '没有画出来'))
+        self.assertEqual(self.client.delete(f'/api/live2d/projects/{project}').status_code, 200)
+        self.assertFalse(self.folder(job_id).exists() or self.folder(again).exists())  # 工程删了，没处理的重画也不用留
+
+    def test_jobs_and_workers_stay_within_one_account(self):
+        job_id = self.create()
+        self.claim()
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split'})
+        self.user = 2
+        self.assertFalse(self.get('/jobs')['enabled'])
+        self.assertIsNone(self.claim(worker='other'))
+        for method, path in (('get', ''), ('delete', ''), ('post', '/stop'), ('post', '/start')):
+            self.assertIn(getattr(self.client, method)(f'/api/live2d/jobs/{job_id}{path}', **({'json': {'stage': 'split'}} if method == 'post' else {})).status_code, (404,))
+        self.assertEqual(self.post(f'/worker/jobs/{job_id}/progress', {'worker': 'other'}).status_code, 404)
+        self.assertEqual(self.client.post(f'/api/live2d/worker/jobs/{job_id}/files', files={'file': ('x.png', png())}, data={'path': 'layers/a.png'}).status_code, 404)
+
+    def test_worker_files_stay_in_the_job_folder(self):
+        job_id = self.create()
+        self.claim()
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split'})
+        self.claim()
+        for path in ('../x.png', 'layers/../../x.png', 'other/x.png', 'layers/x.txt', 'layers/X.png'):
+            self.assertEqual(self.client.post(f'/api/live2d/worker/jobs/{job_id}/files', files={'file': ('x.png', png())}, data={'path': path}).status_code, 422)
+
+    def test_a_job_is_not_given_to_a_closed_connection(self):
+        job_id = self.create()
+        self.claim()
+        self.post(f'/jobs/{job_id}/start', {'stage': 'split'})
+
+        async def gone(request):
+            return True
+
+        with patch('fastapi.Request.is_disconnected', gone):
+            self.assertIsNone(self.claim())
+        self.assertEqual(self.get(f'/jobs/{job_id}')['status'], 'queued')
+        self.assertEqual(self.claim()['job_id'], job_id)
+
+    def test_unfinished_rows_are_kept_until_the_start(self):
+        job_id = self.create()
+        self.claim()
+        plan = self.get(f'/jobs/{job_id}')['plan']
+        plan['images'].append({'id': 'part_1', 'title': '新图层', 'draw': '', 'use': True})
+        plan['hints'].append({'id': 'hint_1', 'title': '', 'ask': '', 'use': False})
+        plan['story'].append({'time': '', 'text': ''})
+        saved = self.client.put(f'/api/live2d/jobs/{job_id}', json={'plan': plan}).json()['plan']
+        self.assertEqual((saved['images'][-1]['id'], saved['hints'][-1]['id'], saved['story'][-1]), ('part_1', 'hint_1', {'time': '', 'text': ''}))
+        refused = self.post(f'/jobs/{job_id}/start', {'stage': 'split'})
+        self.assertEqual((refused.status_code, '“新图层”还没写' in refused.text), (422, True))
+        saved['images'][-1]['draw'] = '一只小鸟'
+        started = self.post(f'/jobs/{job_id}/start', {'stage': 'split', 'plan': saved}).json()['plan']
+        self.assertEqual((started['images'][-1]['draw'], len(started['hints']), started['story'][-1]['text'] != ''), ('一只小鸟', len(plan['hints']) - 1, True))
+
+    def test_changing_the_order_in_the_plan_moves_finished_layers(self):
+        job_id = self.create()
+        self.split(job_id)
+        with self.sessions() as db:
+            row = db.query(Live2DJob).filter(Live2DJob.job_id == job_id).one()
+            row.layers = {**row.layers, 'layers': [{**row.layers['layers'][0], 'z': 1.5, 'note': '前后次序按原图调整过'}]}
+            db.commit()
+        plan = self.get(f'/jobs/{job_id}')['plan']
+        sword = next(item for item in plan['images'] if item['id'] == 'sword')
+        layer = lambda: self.client.put(f'/api/live2d/jobs/{job_id}', json={'plan': plan}).json()['layers']['layers'][0]
+        sword['title'] = '弯刀'
+        self.assertEqual((layer()['z'], 'note' in layer()), (1.5, True))  # 只改了名字，自动调整过的次序还在
+        sword['z'] = 9
+        self.assertEqual((layer()['z'], 'note' in layer()), (9, False))
+
+    def test_files_are_handled_without_holding_the_job_row(self):
+        """锁着任务行去存文件，报进度的请求会在主循环上等锁，整个后端就卡住了。"""
+        sessions, busy, real_store, real_unpack = [], [], jobs.store_file, store.unpack
+
+        def tracked():
+            with self.sessions() as db:
+                sessions.append(db)
+                yield db
+
+        def watch(real):
+            return lambda *args, **options: (busy.append(sessions[-1].in_transaction()), real(*args, **options))[1]
+
+        self.client.app.dependency_overrides[get_db] = tracked
+        with patch('server.live2d.jobs.store_file', side_effect=watch(real_store)), patch('server.live2d.store.unpack', side_effect=watch(real_unpack)):
+            job_id = self.create()
+            self.split(job_id)
+            self.client.post(f'/api/live2d/jobs/{job_id}/layers/sword', files={'file': ('x.png', png((768, 1024)))})
+            self.post(f'/jobs/{job_id}/start', {'stage': 'build'})
+            self.claim(['build'])
+            self.assertEqual(self.client.post(f'/api/live2d/worker/jobs/{job_id}/project', files={'file': ('a.zip', bundle())}, data={'report': '{}'}).status_code, 200)
+        self.assertEqual(busy, [False, False, False])
+
+
+if __name__ == '__main__':
+    unittest.main()

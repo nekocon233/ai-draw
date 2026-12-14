@@ -2429,7 +2429,16 @@
   will-change: left, top, width, height;
 }
 
+/* 部件画板垫在下面的原图，比画布大也照常露出来 */
+.frame-canvas-underlay {
+  position: absolute;
+  max-width: none;
+  opacity: 0.32;
+  pointer-events: none;
+}
+
 .frame-canvas-stage canvas {
+  position: relative;
   width: 100%;
   height: 100%;
   display: block;

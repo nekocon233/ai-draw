@@ -1,0 +1,187 @@
+"""看图列清单：一张角色图要拆成哪些图层、补画哪些被挡住的地方、准备哪些表情、待机演什么。
+
+清单由大模型写，用户在界面里改，制作服务照着画。normalize_plan 对两边来的数据用同一套规则。
+"""
+import json
+import re
+from typing import Any, Iterable, Optional
+
+from utils.llm import LanguageModel
+
+# See-through 会拆出的层。-r 是角色自己的右边，也就是画面左边
+SEETHROUGH = {
+    "wings": ("翅膀", -2), "tail": ("尾巴", -1), "back_hair": ("后发", 0), "legwear": ("腿", 2), "footwear": ("鞋", 2.5), "bottomwear": ("下装", 3), "neck": ("脖子", 4),
+    "topwear": ("上衣", 5), "objects": ("手持物", 5.6), "handwear-r": ("左臂", 6), "handwear-l": ("右臂", 6.1), "ears-r": ("左耳", 6.8), "ears-l": ("右耳", 6.8), "face": ("脸", 7), "earwear": ("耳饰", 7.5),
+    "nose": ("鼻子", 8), "mouth": ("嘴", 8.1), "eyewhite-r": ("左眼白", 10), "eyewhite-l": ("右眼白", 10), "irides-r": ("左眼珠", 12), "irides-l": ("右眼珠", 12), "eyelash-r": ("左睫毛", 14), "eyelash-l": ("右睫毛", 14),
+    "eyebrow-r": ("左眉", 15), "eyebrow-l": ("右眉", 15), "front_hair": ("前发", 16), "headwear": ("头饰", 18), "eyewear": ("眼镜", 19),
+}
+ENGINES = ("seethrough", "nanobanana")
+SPLITS = ("none", "pair", "face")
+IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,30}")
+MAX_IMAGES = 30
+MAX_EXTRAS = 12
+# 清单有几千字，比其他看图任务慢得多
+REPLY_SECONDS = 420
+
+SYSTEM = """你是资深 2D 角色动画师，做过很多 Live2D 级别的立绘拆件。现在要把一张角色立绘做成会动的待机动画，你负责第一步：看图列清单。
+
+后面的流程是：画图模型照清单把每一部分单独画成完整的图层（被挡住的地方补画完整），另外画几张只改一处的补画图和表情图；然后动画师沿墨线剪成 60～100 个部件，绑骨架、接弹簧、排待机动作。
+
+只输出一个 JSON 对象，不要代码块标记，不要解释。左右一律按画面说，不按角色自己的左右手。全部用简体中文，id 用小写英文。
+
+字段：
+- suitable：能不能做。要求单个角色、全身入镜、没有被画面裁掉、正面或四分之三侧面、背景干净。不满足时为 false。
+- problems：给用户看的提醒，没有就是空数组。例如“左脚被画面裁掉了一点，动起来会看到切口”。
+- name：2～8 个字的角色称呼。
+- character：角色描述，数组，每项一句话，按 头、身体、左臂、右臂、腿、其他 的顺序。写清颜色、形状、各部分在哪里、谁挡住谁，动画师要靠它认出每一处。
+- images：要单独画的图层，10～18 张。
+- hints：补画图，1～3 张。在原图上只去掉一样东西，露出它后面的东西。
+- expressions：只改脸的表情图，3～5 张；动作里用到的小道具也放在这里，最多 1 个。
+- parts：动画师最后至少要分开的部件，数组，10～18 项。每项写一个部位怎么分，例如“双马尾左右各 4 件：上段、中段、外侧尖梢、内侧尖梢”，不要一件写一项。总数 50～80 件，头部占一半以上：头发、脸、衣摆、手这些会动的分细；踩在地上的鞋、整块的武器和镜框不用再拆。
+- story：待机动作，6～8 拍，总长 10 秒左右。
+
+images 每项：{"id", "title", "draw", "skip", "split", "labels", "hair", "seethrough", "engine", "z"}
+- 一张图只画一样东西，或左右成对的同一样东西。凡是会分开动的都要单独一张：动物耳朵、尾巴、翅膀、飘带、披风、武器、腰带和小包、头饰等。不要漏掉画面上任何一块。
+- draw 写画什么：形状、颜色、从哪里到哪里，被挡住的部分要“画完整”。skip 写不画什么：把相邻的、容易一起画进来的东西都列上。
+- split：成对的写 "pair"，labels 给出画面左边和右边两个名字；脸底写 "face"；其余写 "none"，labels 给一个名字。
+- hair：只给头发、动物耳朵、尾巴这类毛发写 true，发束之间露出来的白底会一起抠掉。衣服、脸、道具都写 false，哪怕它们是白色的，否则白色会被当成背景抠掉。
+- seethrough：本地拆层模型里对应的类别，可以有几个，没有对应就给空数组。类别只有：back_hair front_hair face neck topwear bottomwear legwear footwear handwear-l handwear-r headwear earwear objects tail wings ears-l ears-r eyewhite-l eyewhite-r irides-l irides-r eyelash-l eyelash-r eyebrow-l eyebrow-r nose mouth eyewear。-r 是画面左边，-l 是画面右边。
+- engine：本地拆层模型一次两分半钟就能拆完，眼珠、上睫毛、眉毛、嘴拆得很好，没有被头饰压住的前发也可以，这几样写 "seethrough"。它经常把上衣和裙子、裤子和腿、头发和尾巴粘在一起，会漏掉动物耳朵，也不补画被挡住的部分，所以脸底、后脑头发、衣服、手臂、腿、鞋、头饰、武器、尾巴、飘带都写 "nanobanana"。
+- z：前后次序，大的在前。参考：尾巴 -1，后脑头发 0，动物耳朵 0.5，身后的飘带 1，腿 2，裤子或裙子 3，上衣 5，腰带 5.4，武器 5.6，手臂 6，脸 7，围巾 8，眼珠 12，睫毛 14，前发 16，头饰 18。谁挡住谁要以画面为准。
+
+必须有的图：后脑头发（完整一片，被脸和刘海挡住的部分也画上）、前发（刘海、鬓发、呆毛）、脸底（split 为 "face"，draw 里写“两只完全空白的纯白色眼睛”，skip 里写上虹膜、瞳孔、高光、睫毛、眉毛、嘴）、眼珠（完整的椭圆，包括瞳孔和高光）、上睫毛（眼睛中间留白）、上身躯干（没有手臂，连着一段脖子）、腿（从大腿根到脚）、每条手臂。
+
+hints 每项：{"id", "title", "ask"}，ask 写“只去掉……，露出……”，再列出必须保持不变的东西。有刘海就一定要有一张去掉刘海、鬓发和呆毛的。
+expressions 每项：{"id", "title", "ask"}，ask 写“只改……：……”。一定要有自然闭眼（id 为 closed）。其余按 story 的需要挑，例如微笑、吃惊、害羞、打喷嚏，嘴型要各不相同。小道具的 ask 写“只在画面空白处加一个……，完全不碰到角色”。
+
+story 每项：{"time": "0～2.3 秒", "text": "……"}。这是待机，不是过场动画：动作小而准，脚不离开原地，最后一拍要回到开头。给角色一个符合性格的小情节，用眼睛、耳朵、头、头发、衣服来演；先后顺序是眼睛先动、头跟上、身体最后。开头两拍是安静站着：呼吸、眨眼、头发衣服轻轻飘。"""
+
+EXAMPLE = {
+    "suitable": True, "problems": [], "name": "狐耳忍者",
+    "character": ["头：灰白色蓬松短发，两只大狐耳（深灰耳尖、粉色内耳、耳根白绒毛），头顶一撮翘起的呆毛，刘海中间一束垂到鼻子上方。额头有一条深灰色护额。金色眼睛半睁，粗黑上睫毛。画面右边露出一只耳朵，挂着红色耳坠。"],
+    "images": [
+        {"id": "fox_ears", "title": "狐狸耳朵", "draw": "头顶的两只狐狸耳朵：深灰色耳尖、粉红色内耳、耳根处的白色绒毛，耳根一直画到头顶里面", "skip": "头发、刘海、呆毛、脸、围巾、身体和刀", "split": "pair", "labels": ["左狐耳", "右狐耳"], "hair": True, "seethrough": [], "engine": "nanobanana", "z": 0.5},
+        {"id": "legs", "title": "腿和靴子", "draw": "两条从大腿根到脚的完整的腿：肤色的腿、小腿上的灰色绑带、深色短靴", "skip": "裤子、上半身、尾巴和刀", "split": "pair", "labels": ["左腿", "右腿"], "hair": False, "seethrough": ["legwear", "footwear"], "engine": "nanobanana", "z": 2},
+        {"id": "sword", "title": "武器", "draw": "一把完整的弯刀，包括棕色护手和被手挡住的刀柄；长度、刀尖的位置与原图一样", "skip": "手、手臂和人物", "split": "none", "labels": ["弯刀"], "hair": False, "seethrough": ["objects"], "engine": "nanobanana", "z": 5.6},
+        {"id": "face", "title": "脸底", "draw": "完整的脸、额头上的深灰色护额带子、画面右侧的耳朵和红色耳坠，和两只完全空白的纯白色眼睛", "skip": "虹膜、瞳孔、高光、睫毛、眉毛、嘴、头发、狐狸耳朵、围巾和身体", "split": "face", "labels": ["脸、耳朵、护额"], "hair": False, "seethrough": ["face", "ears-l", "earwear", "nose"], "engine": "nanobanana", "z": 7},
+    ],
+    "hints": [{"id": "no_bangs", "title": "去掉刘海", "ask": "只去掉这个角色的刘海、脸两侧的鬓发和头顶翘起的呆毛，露出完整的额头、完整的护额带子、两条完整的眉毛、两只完整的眼睛（睫毛两端都在）和完整的脸两侧轮廓，头发从发际线往后梳。狐狸耳朵、后脑勺的头发、耳坠、围巾、身体、刀和尾巴都和原图完全一样"}],
+    "expressions": [
+        {"id": "closed", "title": "自然闭眼", "ask": "只改这个角色的眼睛：两只眼睛自然闭上，变成两条向下弯的粗黑睫毛弧线。眉毛和嘴不变"},
+        {"id": "sneeze", "title": "打喷嚏", "ask": "只改这个角色的脸：正在打喷嚏的那一瞬间，两只眼睛用力闭紧，眉毛皱起来，嘴巴张开成一个小椭圆，能看到深红色口腔。头不要转动"},
+        {"id": "leaf", "title": "道具：枫叶", "ask": "只在画面右边的空白处加一片小小的橙红色枫叶，粗黑描边，画风和角色一样，大小和角色的一只眼睛差不多，完全不碰到角色"},
+    ],
+    "parts": ["狐耳左右各两件：耳廓、耳根绒毛", "围巾一圈、围巾飘带"],
+    "story": [{"time": "0～2.3 秒", "text": "装酷站着：两次呼吸，尾巴慢慢扫一下，围巾飘着，眨一次眼"}, {"time": "4.4～5.4 秒", "text": "枫叶落在鼻尖：对眼看它，眉毛一高一低，头轻轻抖两下"}],
+}
+
+
+class PlanError(ValueError):
+    """清单有问题，文字直接给用户看。"""
+
+
+def _text(value: Any, limit: int) -> str:
+    return re.sub(r"\s+", " ", value).strip()[:limit] if isinstance(value, str) else ""
+
+
+def _texts(value: Any, limit: int, most: int) -> list[str]:
+    items = value if isinstance(value, list) else [value]
+    return [text for text in (_text(item, limit) for item in items) if text][:most]
+
+
+def _identifier(value: Any, taken: set[str], fallback: str) -> str:
+    name = re.sub(r"[^a-z0-9_]+", "_", str(value or "").lower()).strip("_")[:28]
+    name = name if IDENTIFIER.fullmatch(name) else fallback
+    unique, index = name, 2
+    while unique in taken:
+        unique, index = f"{name}_{index}", index + 1
+    taken.add(unique)
+    return unique
+
+
+def _image(value: dict, taken: set[str], draft: bool) -> Optional[dict]:
+    draw, title = _text(value.get("draw"), 400), _text(value.get("title"), 30)
+    if not draft and not (draw and title):
+        return None
+    split = value.get("split") if value.get("split") in SPLITS else "none"
+    labels = _texts(value.get("labels"), 30, 2)
+    if split == "pair" and len(labels) != 2:
+        labels = [f"左{title}", f"右{title}"]
+    if split != "pair":
+        labels = [labels[0] if labels else title or "新图层"]
+    classes = [name for name in dict.fromkeys(_texts(value.get("seethrough"), 20, 12)) if name in SEETHROUGH]
+    z = value.get("z")
+    return {
+        "id": _identifier(value.get("id"), taken, "part"), "title": title, "draw": draw, "skip": _text(value.get("skip"), 400), "split": split, "labels": labels,
+        "hair": bool(value.get("hair")), "seethrough": classes,
+        # 没有对应类别的，本地模型拆不出来
+        "engine": value["engine"] if value.get("engine") in ENGINES and classes else "nanobanana",
+        "z": round(float(z), 3) if isinstance(z, (int, float)) and not isinstance(z, bool) and abs(z) < 1000 else float(SEETHROUGH[classes[0]][1] if classes else 5),
+        "use": value.get("use") is not False,
+    }
+
+
+def normalize_plan(data: Any, draft: bool = False) -> dict:
+    """整理清单：缺的补上，多余的丢掉，长度和数量收在范围内。大模型写的和用户改过的都走这里。
+
+    draft 用在用户边改边存的时候：刚加的、还没写内容的也留着，开始画之前由 missing_text 检查。
+    """
+    if not isinstance(data, dict):
+        raise PlanError("清单格式不对")
+    taken: set[str] = set()
+    images = [item for item in (_image(value, taken, draft) for value in data.get("images") or [] if isinstance(value, dict)) if item][:MAX_IMAGES]
+    if not images:
+        raise PlanError("清单里至少要有一张图层")
+
+    def extras(key: str, fallback: str) -> list[dict]:
+        result = []
+        for value in (data.get(key) or [])[:MAX_EXTRAS] if isinstance(data.get(key), list) else []:
+            ask, title = (_text(value.get("ask"), 500), _text(value.get("title"), 30)) if isinstance(value, dict) else ("", "")
+            if (ask and title) or (draft and isinstance(value, dict)):
+                result.append({"id": _identifier(value.get("id"), taken, fallback), "title": title, "ask": ask, "use": value.get("use") is not False})
+        return result
+
+    story = [{"time": _text(beat.get("time"), 24), "text": _text(beat.get("text"), 400)} for beat in data.get("story") or [] if isinstance(beat, dict) and (draft or _text(beat.get("text"), 400))][:14]
+    return {
+        "suitable": data.get("suitable") is not False, "problems": _texts(data.get("problems") or [], 160, 8), "name": _text(data.get("name"), 20),
+        "character": _texts(data.get("character") or [], 500, 14), "images": images, "hints": extras("hints", "hint"), "expressions": extras("expressions", "expression"),
+        "parts": _texts(data.get("parts") or [], 240, 90), "story": story,
+    }
+
+
+def missing_text(plan: dict) -> Optional[str]:
+    """要画、但还没写清楚画什么的第一张。"""
+    for item in [*plan["images"], *plan["hints"], *plan["expressions"]]:
+        if item["use"] and not (item["title"] and item.get("draw", item.get("ask"))):
+            return f"“{item['title'] or '没有名字的一张'}”还没写要画什么"
+    return None
+
+
+def parse_reply(text: str) -> dict:
+    """大模型偶尔会带上代码块标记或前后说明，取出其中的 JSON 对象。"""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise PlanError("没有列出清单，请再试一次")
+    try:
+        return normalize_plan(json.loads(text[start:end + 1]))
+    except (ValueError, RecursionError) as error:
+        raise PlanError("清单没有写完整，请再试一次") from error
+
+
+def make_plan(image: str, wish: str = "", model: Optional[LanguageModel] = None) -> dict:
+    """image 是 data URL。wish 是用户对动作的要求。"""
+    ask = f"输出格式示例（另一个角色，内容有删节）：\n{json.dumps(EXAMPLE, ensure_ascii=False)}\n\n请为附图里的角色写一份完整的清单。"
+    if wish.strip():
+        ask += f"\n\n用户对待机动作的要求，story 和 expressions 要照着来：{wish.strip()[:600]}"
+    model = model or LanguageModel()
+    last: Optional[Exception] = None
+    for _ in range(2):
+        try:
+            return parse_reply(model.complete(ask, system=SYSTEM, images=[image], timeout=REPLY_SECONDS, reasoning_effort="low"))
+        except PlanError as error:
+            last = error
+    raise last or PlanError("没有列出清单")
+
+
+def describe(items: Iterable[dict]) -> str:
+    return "、".join(item["title"] for item in items)
