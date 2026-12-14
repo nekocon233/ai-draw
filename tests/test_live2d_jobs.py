@@ -31,6 +31,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual([image['id'] for image in plan['images']], ['fox_ears', 'legs', 'sword', 'face'])
         self.assertEqual(plan['images'][0]['labels'], ['左狐耳', '右狐耳'])
         self.assertEqual(normalize_plan(plan), plan)  # 用户保存过的再整理一遍也不变
+        self.assertEqual([pose['id'] for pose in plan['poses']], ['rub_nose'])
 
     def test_gaps_are_filled_and_junk_is_dropped(self):
         plan = normalize_plan({'images': [
@@ -41,7 +42,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual((first['id'], first['labels'], first['engine'], first['z']), ('part', ['左左手', '右左手'], 'nanobanana', 5.0))
         self.assertEqual((second['seethrough'], second['engine'], second['z']), (['handwear-l'], 'seethrough', 6.1))
         self.assertEqual(third['id'], 'hand_2')
-        self.assertEqual((plan['hints'], plan['story']), ([], [{'time': '', 'text': '呼吸'}]))
+        self.assertEqual((plan['hints'], plan['poses'], plan['story']), ([], [], [{'time': '', 'text': '呼吸'}]))
         for value in (None, [], {}, {'images': []}, {'images': [{}]}, {'images': 'x'}):
             with self.assertRaises(PlanError):
                 normalize_plan(value)

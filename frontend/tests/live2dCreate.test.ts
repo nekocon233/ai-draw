@@ -9,7 +9,7 @@ const image = (id: string, change: Partial<PlanImage> = {}): PlanImage => ({ id,
 const plan: Plan = {
   suitable: true, problems: [], name: '小人', character: [], parts: [], story: [],
   images: [image('torso'), image('eyes', { engine: 'seethrough', seethrough: ['irides-l'] }), image('old', { use: false })],
-  hints: [{ id: 'no_bangs', title: '去掉刘海', ask: '只去掉刘海', use: true }], expressions: [{ id: 'closed', title: '闭眼', ask: '只改眼睛', use: true }],
+  hints: [{ id: 'no_bangs', title: '去掉刘海', ask: '只去掉刘海', use: true }], expressions: [{ id: 'closed', title: '闭眼', ask: '只改眼睛', use: true }], poses: [],
 };
 const layers: Layers = {
   layers: [{ name: 'torso', item: 'torso', label: '身体', z: 5, engine: 'nanobanana', file: 'layers/a.png', check: { ok: false, why: '偏了' } }, { name: 'eyes', item: 'eyes', label: '眼', z: 12, engine: 'nanobanana', file: null, check: { ok: false } }],
@@ -47,6 +47,10 @@ test('改清单不动原来的数据，没改的保持原引用', () => {
   const twice = addImage(addImage(plan).plan);
   assert.equal(twice.id, 'part_2');
   assert.equal(addExtra(plan, 'expressions').plan.expressions.length, 2);
+  const posed = addExtra(plan, 'poses');
+  assert.deepEqual([posed.id, posed.plan.poses[0].title], ['pose_1', '新姿势']);
+  assert.equal(addExtra(posed.plan, 'poses').id, 'pose_2');
+  assert.equal(estimateSplit(posed.plan, 'nanobanana', null).remote, estimateSplit(plan, 'nanobanana', null).remote + 1);
 });
 
 test('没写完的清单不能开始', () => {
@@ -54,6 +58,7 @@ test('没写完的清单不能开始', () => {
   assert.match(planProblem(addImage(plan).plan)!, /新图层.*还没写/);
   assert.match(planProblem({ ...plan, images: [image('a', { use: false })] })!, /至少要留一张/);
   assert.match(planProblem(addExtra(plan, 'hints').plan)!, /还没写/);
+  assert.match(planProblem(addExtra(plan, 'poses').plan)!, /新姿势.*还没写/);
 });
 
 test('一步做完才提醒，用户自己停下的不提醒', () => {

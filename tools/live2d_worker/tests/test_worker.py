@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agents  # noqa: E402
 import build  # noqa: E402
+import critic  # noqa: E402
 import images  # noqa: E402
 import nano  # noqa: E402
 import redraw  # noqa: E402
@@ -267,6 +268,15 @@ class SplitTests(Case):
         self.assertIn("只画两条蓝色手臂；不画身体", self.asked[0][1])
         self.assertEqual(backend.shown[0].get("options") or backend.shown[1].get("options"), {"chat_session": "session-x"})
 
+    def test_a_pose_picture_is_drawn_and_old_plans_have_none(self):
+        pose = {"id": "wave", "title": "挥手", "ask": "只改画面左边的手臂：举起来", "use": True}
+        self.drawings["wave"] = lambda: picture(body, lambda draw: draw.rectangle([30, 60, 60, 150], fill=BLUE, outline=INK, width=5), lambda draw: draw.rectangle([180, 160, 210, 250], fill=BLUE, outline=INK, width=5), head)
+        backend = self.run_split(plan={**json.loads(json.dumps(PLAN)), "poses": [pose]})
+        info = next(info for info in backend.released["layers"]["extras"] if info["id"] == "wave")
+        self.assertEqual((info["kind"], info["check"]["ok"], backend.released["error"]), ("pose", True, None))
+        self.assertIn("举起来", next(prompt for name, prompt in self.asked if name == "wave"))
+        self.assertEqual([item["id"] for item in split.wanted(PLAN)[1]], ["no_arms", "closed"])
+
     def test_bad_model_layers_are_redrawn_only_in_mixed_mode(self):
         self.local = lambda source, stopped, waiting, seed: {"topwear": images.cut_out(picture(lambda draw: draw.rectangle([70, 150, 170, 280], fill=BLUE)), SIZE)}
         backend = self.run_split()
@@ -439,7 +449,8 @@ class RedrawTests(Case):
         self.assertIn({"chat_session": "session-x"}, [shown.get("options") for shown in backend.shown])
 
 
-class AgentTests(Case):
+class CodexCase(Case):
+    """换成假的 Codex 命令行。"""
     LIMITS = {"primary": {"used_percent": 40.0, "resets_at": 4102444800}, "secondary": {"used_percent": 10.0, "resets_at": 4102444800}, "credits": {"balance": "900.5"}}
 
     def setUp(self):
@@ -464,6 +475,25 @@ const wait = (ms) => new Promise((done) => setTimeout(done, ms))
 ;(async () => {{ {script} }})()
 """, encoding="utf-8")
 
+    def fake_agy(self, script: str) -> None:
+        """事件的样子照着 agy 1.5.30 的实际输出写，断线那种是真的断了网录下来的。"""
+        program = self.root / "agy.js"
+        program.write_text(f"""
+const fs = require('fs'), calls = {json.dumps(str(self.calls))}
+fs.appendFileSync(calls, JSON.stringify({{ args: process.argv.slice(2) }}) + '\\n')
+const turn = fs.readFileSync(calls, 'utf8').trim().split('\\n').length
+const say = (event) => console.log(JSON.stringify(event))
+const step = (step_type, state, step_index) => say({{ event: 'step_update', step_update: {{ conversation_id: 'C1', step_index, state, step_type, duration_seconds: 0 }} }})
+const speak = (step_index, text_delta) => say({{ event: 'step_update', step_update: {{ conversation_id: 'C1', step_index, state: 'ACTIVE', step_type: 'agent_response', text_delta }} }})
+const end = (status, rest) => say({{ event: 'result', result: {{ conversation_id: 'C1', status, response: '', num_turns: 1, ...rest }} }})
+const wait = (ms) => new Promise((done) => setTimeout(done, ms))
+say({{ event: 'init', conversation_id: 'C1', init: {{}} }})
+;(async () => {{ {script} }})()
+""", encoding="utf-8")
+        self.patch(agents, "scoped", lambda command, name: ["node", str(program), *map(str, command[command.index("/home/agent/agy") + 1:])])
+        self.patch(agents, "LINE_SECONDS", .2)
+        self.patch(agents, "RETRY_SECONDS", 0)
+
     def session(self, backend=None, **options):
         task = self.task(backend, options={"mode": "mixed", **options})
         workdir = task.folder / "build"
@@ -473,6 +503,8 @@ const wait = (ms) => new Promise((done) => setTimeout(done, ms))
     def sent(self):
         return [json.loads(line) for line in self.calls.read_text(encoding="utf-8").splitlines()]
 
+
+class AgentTests(CodexCase):
     def test_quota_is_read_and_expires(self):
         quota = agents.Quota()
         self.assertFalse(quota.read('{"payload": {}}'))
@@ -632,25 +664,6 @@ process.stdin.on('data', (data) => {
         self.assertEqual(sorted(path.name for path in outside.iterdir()), ["secret"])
         self.assertEqual([path.name for path in work.iterdir()], ["clock.txt"])
 
-    def fake_agy(self, script: str) -> None:
-        """事件的样子照着 agy 1.5.30 的实际输出写，断线那种是真的断了网录下来的。"""
-        program = self.root / "agy.js"
-        program.write_text(f"""
-const fs = require('fs'), calls = {json.dumps(str(self.calls))}
-fs.appendFileSync(calls, JSON.stringify({{ args: process.argv.slice(2) }}) + '\\n')
-const turn = fs.readFileSync(calls, 'utf8').trim().split('\\n').length
-const say = (event) => console.log(JSON.stringify(event))
-const step = (step_type, state, step_index) => say({{ event: 'step_update', step_update: {{ conversation_id: 'C1', step_index, state, step_type, duration_seconds: 0 }} }})
-const speak = (step_index, text_delta) => say({{ event: 'step_update', step_update: {{ conversation_id: 'C1', step_index, state: 'ACTIVE', step_type: 'agent_response', text_delta }} }})
-const end = (status, rest) => say({{ event: 'result', result: {{ conversation_id: 'C1', status, response: '', num_turns: 1, ...rest }} }})
-const wait = (ms) => new Promise((done) => setTimeout(done, ms))
-say({{ event: 'init', conversation_id: 'C1', init: {{}} }})
-;(async () => {{ {script} }})()
-""", encoding="utf-8")
-        self.patch(agents, "scoped", lambda command, name: ["node", str(program), *map(str, command[command.index("/home/agent/agy") + 1:])])
-        self.patch(agents, "LINE_SECONDS", .2)
-        self.patch(agents, "RETRY_SECONDS", 0)
-
     BROKEN = "step('error_message', 'DONE', 7); end('ERROR', { error: 'There was a network issue connecting to the server, please try again.', finished_reason: 'error' }); process.exit(1)"
 
     def test_agy_goes_on_in_the_same_conversation_when_the_line_is_back(self):
@@ -793,19 +806,201 @@ say({{ event: 'init', conversation_id: 'C1', init: {{}} }})
         self.assertNotIn(str(settings.CODEX_HOME) + '"', text)
 
 
+class AskTests(CodexCase):
+    """另开对话问一次。"""
+    SHAPE = {"type": "object"}
+    ANSWER = "fs.writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify({ flaws: [] }))"
+
+    def ask(self, **options):
+        task = self.task(options={"mode": "mixed", **options})
+        picture = task.folder / "ask/a.png"  # 沙箱里只看得到这个文件夹
+        picture.parent.mkdir(exist_ok=True)
+        Image.new("RGB", (8, 8)).save(picture)
+        run = agents.Run(task.folder / "run.json")
+        return run, agents.ask(task, run, task.folder / "ask", "看图", [picture], self.SHAPE)
+
+    def test_a_question_is_asked_apart_and_paid_from_the_same_account(self):
+        quotas = [agents.Quota(used=10, week=5, balance=900, at=1), agents.Quota(used=12, week=6, balance=898.5, at=2)]
+        self.patch(agents, "live_quota", lambda: quotas.pop(0))
+        self.fake_codex(self.ANSWER)
+        run, reply = self.ask()
+        self.assertEqual((reply, run.window, run.week, run.credits), ({"flaws": []}, 2, 1, 1.5))
+        call = self.sent()[0]
+        self.assertIn("--ephemeral", call["args"])
+        self.assertNotIn("resume", call["args"])
+        self.assertEqual((call["prompt"], len([value for value in call["args"] if value == "-i"])), ("看图", 1))
+
+    def test_no_answer_is_asked_again_and_then_given_up(self):
+        self.patch(agents, "reachable", lambda host: True)
+        self.patch(agents, "RETRY_SECONDS", 0)
+        self.fake_codex("const n = fs.readFileSync(" + json.dumps(str(self.calls)) + ", 'utf8').trim().split('\\n').length; if (n < 2) { say({ type: 'turn.failed', error: { message: '太忙' } }); process.exit(1) } " + self.ANSWER)
+        self.assertEqual((self.ask()[1], len(self.sent())), ({"flaws": []}, 2))
+        self.fake_codex("say({ type: 'turn.failed', error: { message: '太忙' } }); process.exit(1)")
+        with self.assertRaisesRegex(agents.AgentError, "太忙"):
+            self.ask()
+
+    def test_agy_looks_with_its_own_model_and_opens_the_pictures_itself(self):
+        answer = '看完了：\n```json\n{"flaws": [1]}\n```'
+        self.fake_agy(f"end('SUCCESS', {{ response: {json.dumps(answer)} }})")
+        self.patch(settings, "AGY", self.root / "agy")
+        run, reply = self.ask(agent="agy")
+        args = self.sent()[0]["args"]
+        self.assertEqual((reply, args[args.index("--model") + 1], "--resume" in args), ({"flaws": [1]}, "gemini-4-neon-medium", False))
+        self.assertIn("JSON Schema", args[-1])
+        self.assertEqual([agents.looking_model(name) for name in ("claude-opus-5-5-high", "gemini-pro-orchestrator")], ["claude-opus-5-5-medium", "gemini-pro-orchestrator"])
+
+    def test_it_waits_for_the_quota_instead_of_spending_credits(self):
+        self.fake_codex(self.ANSWER)
+        waited = []
+        for credits, expected in ((0, 1), (100, 0)):
+            with patch.object(agents, "live_quota", lambda: agents.Quota(used=95, resets_at=4102444800, week=5, balance=900)), patch.object(agents, "wait_for_quota", lambda *values, **_: waited.append(values[2])):
+                self.ask(credits=credits)
+            self.assertEqual(len(waited), expected)
+            waited.clear()
+
+
+def film(folder: Path) -> None:
+    """两秒的逐帧图，每秒 24 帧，画布比原图四边各大 20：第 1 秒左右手臂抬起来，中间闭一下眼。"""
+    folder.mkdir(parents=True)
+    for index in range(49):
+        lift = 60 if 18 <= index <= 30 else 0
+        image = images.cut_out(picture(body, lambda draw: draw.rectangle([30, 160 - lift, 60, 250 - lift], fill=BLUE, outline=INK, width=5), lambda draw: head(draw, SKIN if 8 <= index <= 11 else (255, 255, 255))), SIZE)
+        stage = np.zeros((360, 280, 4), np.uint8)
+        stage[20:340, 20:260] = image
+        Image.fromarray(stage).save(folder / f"f{index:04d}.png")
+
+
+class CriticTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="l2d_test_"))
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        film(self.folder / "frames")
+        picture(body, arms, head).save(self.folder / "ref.png")
+        self.show = critic.Show(self.folder / "frames", self.folder / "ref.png", [-20, -20, 280, 360], 2, [60, 40, 180, 160])
+
+    def flaw(self, **values):
+        return critic.Flaw(**{"time": 1.0, "x": 45, "y": 120, "what": "手臂上多一道线", **values})
+
+    def test_the_moments_cover_every_stage_of_the_motion(self):
+        times = self.show.moments(3)
+        self.assertEqual((self.show.fps, times[0]), (24, 0))
+        self.assertTrue(any(.75 <= time <= 1.25 for time in times), times)
+        self.assertTrue(any(.3 <= time <= .5 for time in times), times)  # 闭眼只占一小块，也要选到
+
+    def test_pictures_show_the_same_spot_in_character_coordinates(self):
+        box = (30, 90, 70, 130)
+        self.assertEqual(self.show.crop(1.0, box).getpixel((15, 20)), BLUE)  # 手臂抬到这里了
+        self.assertEqual(self.show.crop(None, box).getpixel((15, 20)), (255, 255, 255))  # 原图这里是背景
+        self.assertEqual(self.show.crop(0, box).getpixel((15, 20)), tuple(int(critic.CLEAR[i:i + 2], 16) for i in (1, 3, 5)))
+        regions = self.show.regions([0, 1.0])
+        self.assertEqual(set(regions), {"头部", "身体"})
+        self.assertLessEqual(max(self.show.plate(1.0, regions["头部"], "1.0").size), critic.SIDE)
+
+    def test_flaws_are_checked_again_up_close(self):
+        asked = []
+        found = [
+            {"kind": "draw", "time": 1.0, "x": 45, "y": 120, "what": "手臂上多一道线", "should": "去掉", "weight": 2},
+            {"kind": "draw", "time": 99, "x": -500, "y": 9999, "what": "看错的", "should": "", "weight": 1},
+            {"kind": "act", "time": 0.8, "x": 45, "y": 100, "what": "手臂甩出去", "should": "贴着身体", "weight": 3},
+            {"kind": "draw", "time": 1.0, "x": 1, "y": 1, "what": " ", "should": "", "weight": 1},
+            {"kind": "draw", "x": 1, "y": 1, "what": "没写时间"}, "不是对象",
+        ]
+
+        def ask(folder, prompt, pictures, shape):
+            asked.append((prompt, [path.is_file() for path in pictures]))
+            if shape is critic.FOUND:
+                return {"flaws": found}
+            return {"checked": [{"number": 1, "real": True, "weight": 2}, {"number": 2, "real": False}, {"number": "3", "real": True, "what": "左臂中间多一道黑线", "should": "删掉", "weight": 9}, {"number": 4, "real": False, "what": "", "should": "", "weight": 1}, {"number": 5, "real": True, "what": "", "should": "", "weight": 2}, {"number": 9, "real": True, "what": "没有这条", "should": "", "weight": 1}]}
+
+        known = [self.flaw(x=50, y=125, what="没有描线"), self.flaw(x=200, y=200, what="另一处没有描线"), self.flaw(x=230, y=20, what="星星没有描线")]
+        flaws = critic.find(self.show, PLAN, self.folder / "look", ask, known)
+        self.assertEqual([(flaw.what, flaw.weight, flaw.kind) for flaw in flaws], [("左臂中间多一道黑线", 3, "draw"), ("另一处没有描线", 2, "draw"), ("手臂甩出去", 2, "act")])  # 同一处只留看图的人写的；星星没有描线不算
+        self.assertTrue(all(all(there) for _, there in asked))
+        self.assertIn("0～2 秒：站着", asked[0][0])
+        self.assertIn("5. （姿势）0.8 秒 (45,100)：手臂甩出去", asked[1][0])
+        self.assertIn("4. 2.0 秒 (-20,319)：看错的", asked[1][0])  # 时间和坐标收进画面里
+        self.assertEqual(critic.find(self.show, PLAN, self.folder / "none", lambda *_: {"flaws": []}), [])
+
+
+class CheckTests(unittest.TestCase):
+    """验收工具里靠算的几项。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="l2d_test_"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        shutil.copytree(settings.HERE / "kit", self.root / "kit", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(settings.SCHEMA, self.root / "kit/schema.py")
+        sys.path.insert(0, str(self.root / "kit"))
+        self.addCleanup(sys.path.remove, str(self.root / "kit"))
+        for name in ("pack", "schema"):
+            self.addCleanup(sys.modules.pop, name, None)
+            sys.modules.pop(name, None)
+        spec = importlib.util.spec_from_file_location("kit_check", self.root / "kit/check.py")
+        self.check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.check)
+
+    def test_an_edge_without_ink_is_found_but_effects_are_not(self):
+        picture_of = lambda paint: (lambda image: (paint(ImageDraw.Draw(image)), np.asarray(image).astype(np.float32))[1])(Image.new("RGBA", (200, 200)))
+        closed = lambda draw: draw.rectangle([40, 40, 160, 160], fill=RED, outline=INK, width=5)
+        self.assertEqual(self.check.bare_rims(picture_of(closed)), [])
+        broken = lambda draw: (closed(draw), draw.rectangle([154, 80, 160, 110], fill=RED))
+        (size, x, y), = self.check.bare_rims(picture_of(broken))
+        self.assertTrue(15 <= size <= 31 and 155 <= x <= 161 and 85 <= y <= 105, (size, x, y))
+        star = lambda draw: (closed(draw), draw.ellipse([10, 10, 30, 30], fill=(255, 220, 90)))
+        self.assertEqual(self.check.bare_rims(picture_of(star)), [])
+        self.assertEqual([len(group) for group in self.check.gather([(9, 1.0, 10, 10), (20, 1.1, 30, 20), (7, 2.0, 150, 10)])], [2, 1])
+
+    def test_background_that_was_filled_in_is_found(self):
+        ref, layers, work = self.root / "ref.png", self.root / "layers", self.root / "work"
+        layers.mkdir()
+        work.mkdir()
+        SOURCE.save(ref)
+        for index, part in enumerate((body, arms, head)):
+            Image.fromarray(images.cut_out(picture(part), SIZE)).save(layers / f"{index:02d}_x.png")
+        clear = np.zeros((360, 280, 4), np.uint8)
+        clear[20:340, 20:260] = images.cut_out(SOURCE, SIZE)
+        for filled, expected in ((False, []), (True, [(65, 190)])):
+            if filled:
+                clear[170:250, 82:88] = (255, 255, 255, 255)  # 手臂和身体之间的空当
+            self.check.node = lambda *values: Image.fromarray(clear).save(values[3])
+            self.check.spots.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.check.check_paper(self.root, ref, layers, work, [-20, -20, 280, 360])
+            self.assertEqual(len(self.check.spots), len(expected))
+            for spot, (x, y) in zip(self.check.spots, expected):
+                self.assertTrue(abs(spot["x"] - x) <= 3 and abs(spot["y"] - y) <= 15, spot)
+
+
 class BuildTests(Case):
     def setUp(self):
         super().setUp()
         self.patch(build, "KIT", self.root / "kit")
         build.install_kit()
-        # 没有浏览器也能测：预览和验收换成假的
+        # 没有浏览器也能测：预览、验收和挑毛病换成假的
         self.patch(build, "tool", self.tool)
+        self.levels, self.looks = [], []
+        self.real_look = build.look_for_flaws
+        self.patch(build, "look_for_flaws", self.look)
+        self.patch(critic, "sheets", self.sheets)
+
+    def look(self, task, run, out, report, face):
+        found = self.looks.pop(0) if self.looks else []
+        if isinstance(found, Exception):
+            raise found
+        run.found += sum(flaw.what not in [old["what"] for old in run.flaws] for flaw in found)
+        return None, found
+
+    def sheets(self, show, flaws, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (30, 20)).save(folder / "1.png")
+        return [folder / "1.png"]
 
     def tool(self, command, limit):
         if str(command[1]).endswith("check.py"):
             work = Path(command[command.index("--work") + 1])
             work.mkdir(parents=True)
-            (work / "report.json").write_text(json.dumps({"facts": [{"id": "rest", "label": "静止时和原图", "value": "99%", "level": "ok"}], "parts": 1}), encoding="utf-8")
+            level = self.levels.pop(0) if self.levels else "ok"
+            (work / "report.json").write_text(json.dumps({"facts": [{"id": "rest", "label": "静止时和原图", "value": "99%", "level": level}], "spots": [], "parts": 1}), encoding="utf-8")
             for name in build.PICTURES:
                 Image.new("RGB", (20, 20)).save(work / f"{name}.png")
         elif str(command[1]).endswith("poses.mjs"):
@@ -861,7 +1056,7 @@ class BuildTests(Case):
         task = self.task(backend, layers=self.layers(backend), options={"agent": "astra", "wish": "打个喷嚏"})
         workdir, run, pictures = build.prepare(task)
         text = (workdir / "BRIEF.md").read_text(encoding="utf-8")
-        self.assertNotRegex(text, r"\{(name|width|height|seconds|frames|example|minutes|face|character|layers|extras|parts|story|wish)\}")
+        self.assertNotRegex(text, r"\{(name|width|height|seconds|frames|example|minutes|face|character|layers|extras|parts|poses|story|wish)\}")
         for piece in ("「小人」", "8 秒左右", "192 帧", "`layers/00_torso.png`：身体（检查没过：画到轮廓外面 5%，只当参考）", "`closed.png`：闭眼。只改眼睛：闭上", "以这句为准：打个喷嚏", '{"width": 240, "height": 320}', "1. **0～2 秒**：站着"):
             self.assertIn(piece, text)
         self.assertNotIn("no_arms.png", text)
@@ -964,6 +1159,157 @@ class BuildTests(Case):
         self.assertIsNotNone(first)
         self.assertEqual(seen[1:], [("T1", "袖口多了一条线", [], False)] * 2)
         self.assertEqual((backend.delivered["report"]["minutes"], backend.delivered["report"]["stalled"]), (30, 82))
+
+    def flawed(self, *groups):
+        self.looks = [[critic.Flaw(1.0, 10, 20, text, "改好", 2) for text in group] if isinstance(group, tuple) else group for group in groups]
+
+    def polished(self, backend, break_at=0):
+        """每说一次话就把身体染成另一种颜色，好认出交出去的是哪一版。"""
+        prompts = []
+
+        def run_codex(session, prompt, pictures, allowance):
+            prompts.append((prompt, pictures, session.run.thread))
+            session.run.thread, session.run.reply = "T1", f"第 {len(prompts)} 次"
+            if len(prompts) == break_at:
+                raise agents.AgentError("这一周的额度用完了")
+            self.make_character(session.workdir / "out")
+            Image.new("RGBA", (20, 30), (len(prompts) * 10, 10, 10, 255)).save(session.workdir / "out/textures/body.png")
+            session.watch()
+            session.watch()
+
+        with patch.object(agents, "run_codex", run_codex):
+            build.run(self.task(backend, layers=self.layers(backend), options={"agent": "astra", "credits": 0}))
+        shade = None
+        if backend.delivered:
+            with zipfile.ZipFile(io.BytesIO(backend.delivered["bundle"])) as archive:
+                shade = Image.open(io.BytesIO(archive.read("textures/body.png"))).getpixel((0, 0))[0] // 10
+        return prompts, shade
+
+    def fact(self, backend):
+        return next(fact for fact in backend.delivered["report"]["facts"] if fact["id"] == "flaws")
+
+    def test_flaws_go_back_to_the_same_conversation_until_they_are_gone(self):
+        backend = FakeBackend()
+        self.flawed(("耳朵重影", "袖口断线"), ("袖口断线", "多一个黑点"), ("多一个黑点",))
+        prompts, shade = self.polished(backend)
+        self.assertEqual((len(prompts), shade), (3, 3))
+        self.assertIn("1. （停下来看得见）1.0 秒 (10,20)：耳朵重影。改好。", prompts[1][0])
+        self.assertIn("`work/flaws_1/1.png`", prompts[1][0])
+        self.assertIn("现在是第 0 分钟，做到第 12 分钟左右收尾", prompts[1][0])
+        self.assertEqual((prompts[1][2], [path.name for path in prompts[1][1]]), ("T1", ["1.png"]))
+        self.assertIn("还有这些地方没改好", prompts[2][0])
+        report = backend.delivered["report"]
+        self.assertEqual((self.fact(backend)["value"], self.fact(backend)["level"], report["flaws"]), ("挑出 3 处，改好 2 处，还剩 1 处", "look", ["1.0 秒 (10,20)：多一个黑点。改好。"]))
+        self.assertEqual((report["summary"], "flaws" in report["images"]), ("第 3 次", True))
+
+    def test_the_second_look_goes_through_the_old_list_too(self):
+        backend = FakeBackend()
+        task = self.task(backend, layers=self.layers(backend))
+        workdir, run, _ = build.prepare(task)
+        self.make_character(workdir / "out")
+        film(task.folder / "check/frames")
+        yes, no = lambda number: {"number": number, "real": True}, lambda number: {"number": number, "real": False}
+        asked, answers = [], [{"flaws": [{"kind": "draw", "time": 1.0, "x": 120, "y": 200, "what": "新看到的", "should": "", "weight": 1}]}, {"checked": [yes(1), yes(2)]}, {"checked": [yes(1), no(2)]}]
+        run.rounds, run.found = 1, 2
+        run.flaws = [vars(critic.Flaw(0.5, 60, 90, "没改好的")), vars(critic.Flaw(0.5, 150, 90, "改好的"))]
+        report = {"facts": [], "spots": [{"time": 0.0, "x": 45, "y": 240, "what": "没有描线", "should": "补上"}]}
+        with patch.object(agents, "ask", lambda task, run, folder, prompt, pictures, shape: (asked.append(prompt), answers.pop(0))[1]):
+            _, left = self.real_look(task, run, workdir / "out", report, "60,40,180,160")
+            self.assertEqual(([flaw.what for flaw in left], run.found, len(asked)), (["没改好的", "没有描线", "新看到的"], 4, 3))
+            # 改够两轮以后不再从头找，只看单子上的改好没有
+            run.rounds, run.flaws = 2, [vars(flaw) for flaw in left]
+            answers.append({"checked": [no(1), yes(2), no(3)]})
+            _, left = self.real_look(task, run, workdir / "out", {"facts": []}, "60,40,180,160")
+        self.assertEqual(([flaw.what for flaw in left], run.found, len(asked)), (["没有描线"], 4, 4))
+
+    def test_nothing_is_changed_when_nothing_is_wrong(self):
+        backend = FakeBackend()
+        prompts, shade = self.polished(backend)
+        self.assertEqual((len(prompts), shade, self.fact(backend)["value"], backend.delivered["report"]["flaws"]), (1, 1, "没有挑出毛病", []))
+        self.assertNotIn("flaws", backend.delivered["report"]["images"])
+
+    def test_a_repair_that_makes_it_worse_is_taken_back(self):
+        backend = FakeBackend()
+        self.flawed(("耳朵重影",))
+        self.levels = ["ok", "bad", "ok"]
+        prompts, shade = self.polished(backend)
+        self.assertEqual((len(prompts), shade, self.fact(backend)["value"]), (2, 1, "挑出 1 处，改好 0 处，还剩 1 处"))
+
+    def test_a_finished_character_is_delivered_even_if_nobody_can_look(self):
+        backend = FakeBackend()
+        self.flawed(agents.AgentError("没有回答"))
+        prompts, shade = self.polished(backend)
+        self.assertEqual((len(prompts), shade, self.fact(backend)["value"], self.fact(backend)["level"]), (1, 1, "这次没有做", "look"))
+        self.assertIn("没有回答", self.fact(backend)["hint"])
+        # 改到一半额度用完：交改之前最近一次完整的，说明停在哪
+        backend = FakeBackend()
+        self.flawed(("耳朵重影",), ())
+        prompts, shade = self.polished(backend, break_at=2)
+        report = backend.delivered["report"]
+        self.assertEqual((len(prompts), shade, report["cut_short"]), (2, 1, "毛病改到一半，这一周的额度用完了"))
+        self.assertEqual((self.fact(backend)["value"], report["flaws"], "flaws" in report["images"]), ("挑出 1 处，改过以后没有再看", [], False))  # 改到哪里说不准，不能说都没改好
+        # 改完了，第二次没有看成
+        backend = FakeBackend()
+        self.flawed(("耳朵重影",), agents.AgentError("没有回答"))
+        prompts, shade = self.polished(backend)
+        self.assertEqual((len(prompts), shade, self.fact(backend)["value"], backend.delivered["report"]["flaws"]), (2, 2, "挑出 1 处，改过以后没有再看", []))
+
+    def test_a_repair_that_cannot_even_be_checked_is_taken_back(self):
+        backend = FakeBackend()
+        self.flawed(("耳朵重影",))
+        checks, plain = [], build.check
+
+        def check(task, out, face):
+            checks.append(out)
+            if len(checks) == 2:
+                raise RuntimeError("浏览器没有起来")
+            return plain(task, out, face)
+
+        with patch.object(build, "check", check):
+            prompts, shade = self.polished(backend)
+        self.assertEqual((len(prompts), shade, len(checks), self.fact(backend)["value"]), (2, 1, 3, "挑出 1 处，改好 0 处，还剩 1 处"))
+
+    def test_the_list_is_told_again_when_the_repair_was_interrupted(self):
+        backend = FakeBackend()
+        layers = self.layers(backend)
+        workdir, run, _ = build.prepare(self.task(backend, layers=layers))
+        self.make_character(workdir / "out")
+        run.thread, run.attempts, run.rounds, run.request = "T1", 1, 1, "1. 耳朵重影"
+        run.save()
+        prompts = []
+        with patch.object(agents, "run_codex", lambda session, prompt, pictures, allowance: prompts.append(prompt)):
+            build.run(self.task(backend, layers=layers, plan={**json.loads(json.dumps(PLAN)), "poses": []}))  # 旧清单读出来多一个空的 poses，不算换了材料
+        self.assertEqual(len(prompts), 1)
+        self.assertRegex(prompts[0], r"(?s)^刚才中断了.*要做的还是这些.*1\. 耳朵重影")
+        self.assertIsNotNone(backend.delivered)
+
+    def test_a_restart_goes_on_with_the_list_and_not_from_the_start(self):
+        backend = FakeBackend()
+        layers = self.layers(backend)
+        task = self.task(backend, layers=layers)
+        workdir, run, _ = build.prepare(task)
+        self.make_character(workdir / "out")
+        run.thread, run.attempts, run.made = "T1", 1, True
+        run.save()
+        self.flawed(("耳朵重影",))
+        prompts = []
+        with patch.object(agents, "run_codex", lambda session, prompt, pictures, allowance: prompts.append(prompt)):
+            build.run(self.task(backend, layers=layers))
+        self.assertEqual(len(prompts), 1)  # 做完的那一轮不再说一遍，直接去挑毛病
+        self.assertIn("耳朵重影", prompts[0])
+
+    def test_the_hands_are_cut_from_the_pose_picture(self):
+        backend = FakeBackend()
+        layers, plan = self.layers(backend), json.loads(json.dumps(PLAN))
+        self.assertNotIn("动作姿势图", (build.prepare(self.task(backend, job_id="l2j_none", layers=layers))[0] / "BRIEF.md").read_text(encoding="utf-8"))
+        backend.files["extras/wave-1.png"] = backend.files["extras/closed-1.png"]
+        layers["extras"].append({"id": "wave", "kind": "pose", "title": "挥手", "file": "extras/wave-1.png", "check": {"ok": True, "why": ""}})
+        plan["poses"] = [{"id": "wave", "title": "挥手", "ask": "只改左臂：举起来", "use": True}]
+        workdir, _, _ = build.prepare(self.task(backend, layers=layers, plan=plan))
+        text = (workdir / "BRIEF.md").read_text(encoding="utf-8")
+        self.assertIn("- `wave.png`：挥手。只改左臂：举起来\n\n**手照姿势图剪", text)
+        self.assertNotIn("{poses}", text)
+        self.assertTrue((workdir / "inputs/wave.png").is_file())
 
     def test_links_are_refused_and_errors_go_back_to_the_user(self):
         backend = FakeBackend()

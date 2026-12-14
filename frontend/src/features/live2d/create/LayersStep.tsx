@@ -5,7 +5,7 @@ import BuildDialog from './BuildDialog';
 import { useJobs } from './jobStore';
 import { jobsApi } from './jobsApi';
 import Picture, { PictureViewer } from './Picture';
-import { ENGINE_LABEL, estimateSplit, minutesText, patchImage, scoreText, unsettled, type Engine, type Extra, type JobDetail, type Layer, type Layers } from './plan';
+import { ENGINE_LABEL, estimateSplit, EXTRA_LABEL, minutesText, patchImage, scoreText, unsettled, type Engine, type Extra, type JobDetail, type Layer, type Layers } from './plan';
 
 interface Again { id: string; title: string; engines: Engine[]; engine: Engine; why?: string }
 
@@ -68,7 +68,7 @@ export default function LayersStep({ job, layers }: { job: JobDetail; layers: La
     <Card key={layer.name} title={layer.label} file={layer.file} base={base} check={layer.check} tag={ENGINE_LABEL[layer.engine]} layer={layer} onAgain={() => redraw(layer)} onUpload={layer.file ? () => { target.current = layer; input.current?.click(); } : undefined} />
   );
   const extraCard = (extra: Extra) => (
-    <Card key={extra.id} title={extra.title} file={extra.file} base={base} check={extra.check} tag={extra.kind === 'hint' ? '补画' : '表情'} onAgain={() => setAgain({ id: extra.id, title: extra.title, engines: ['nanobanana'], engine: 'nanobanana', why: extra.check.ok ? undefined : extra.check.why })} />
+    <Card key={extra.id} title={extra.title} file={extra.file} base={base} check={extra.check} tag={EXTRA_LABEL[extra.kind]} onAgain={() => setAgain({ id: extra.id, title: extra.title, engines: ['nanobanana'], engine: 'nanobanana', why: extra.check.ok ? undefined : extra.check.why })} />
   );
   const front = [...layers.layers].sort((a, b) => b.z - a.z), good = front.filter(layer => layer.check.ok), goodExtras = layers.extras.filter(extra => extra.check.ok);
   return (
@@ -85,7 +85,7 @@ export default function LayersStep({ job, layers }: { job: JobDetail; layers: La
           <ul className="l2d-layers">{front.filter(layer => !layer.check.ok).map(layerCard)}{layers.extras.filter(extra => !extra.check.ok).map(extraCard)}</ul>
         </section>}
         {good.length > 0 && <section className="l2d-plan-section"><header><h2>图层</h2><small>从前往后排</small></header><ul className="l2d-layers">{good.map(layerCard)}</ul></section>}
-        {goodExtras.length > 0 && <section className="l2d-plan-section"><header><h2>补画和表情</h2><small>给 AI 看清被挡住的地方，和动作里要用的表情</small></header><ul className="l2d-layers is-wide">{goodExtras.map(extraCard)}</ul></section>}
+        {goodExtras.length > 0 && <section className="l2d-plan-section"><header><h2>补画、表情和姿势</h2><small>给 AI 看清被挡住的地方，和动作里要用的表情、手势</small></header><ul className="l2d-layers is-wide">{goodExtras.map(extraCard)}</ul></section>}
         <input ref={input} type="file" accept="image/png" hidden onChange={event => { void upload(event.target.files?.[0]); event.target.value = ''; }} />
       </div>
       <footer className="l2d-create-foot">

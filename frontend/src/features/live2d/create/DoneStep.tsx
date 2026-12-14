@@ -5,7 +5,9 @@ import { agyName, type Fact, type JobDetail } from './plan';
 
 const ICON: Record<Fact['level'], React.ReactNode> = { ok: <CheckCircleFilled aria-label="通过" />, look: <EyeFilled aria-label="看一下" />, bad: <CloseCircleFilled aria-label="不合格" /> };
 const PICTURES: [string, string, string][] = [
+  ['flaws', '还没改好的地方', '左边是成品，右边是原图同一处；姿势类的右边是前后八格'],
   ['compare', '和原图对比', '左边原图，中间是拼回去的样子，右边越亮差得越多'],
+  ['spots', '自动查出来的位置', '上面是成品，下面是原图同一处'],
   ['lines', '描线', '红色是没有墨线的边。毛发叠在一起的地方红是正常的，衣服和道具不该有'],
   ['face', '脸部动作', '全程 24 格'],
   ['sheet', '全身动作', '全程 24 格'],
@@ -27,6 +29,7 @@ export default function DoneStep({ job }: { job: JobDetail }) {
             <ul className="l2d-facts">{facts.map(fact => <li key={fact.id} className={`is-${fact.level}`}>{ICON[fact.level]}<span>{fact.label}</span><strong>{fact.value}</strong>{fact.hint && <small>{fact.hint}</small>}</li>)}</ul>
           </div>
         </div>
+        {report.flaws?.length ? <div className="l2d-notes"><strong>放大看，还有这些地方没改好</strong><ul>{report.flaws.map(text => <li key={text}>{text}</li>)}</ul></div> : null}
         <section className="l2d-plan-section"><header><h2>检查图</h2></header>
           <ul className="l2d-shots">{PICTURES.filter(([key]) => shots[key]).map(([key, title, hint]) => <li key={key}><Image src={job.base_url + shots[key]} alt={title} loading="lazy" preview={{ mask: '放大看' }} /><strong>{title}</strong><small>{hint}</small></li>)}</ul>
         </section>

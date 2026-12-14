@@ -1,11 +1,12 @@
 """一条命令跑完验收，并拼好给人看的图。
 
-用法：python kit/check.py <成品目录> --ref inputs/ref.png --work work/check [--face 左,上,右,下] [--quick]
-  --face 是脸部区域（角色坐标），用来拼放大图；--quick 只取 24 fps，边做边看用，最后一次不要加。
+用法：python kit/check.py <成品目录> --ref inputs/ref.png --work work/check [--layers inputs/layers] [--face 左,上,右,下] [--quick]
+  --layers 是拆好的图层，用来认出哪里是背景；--face 是脸部区域（角色坐标），用来拼放大图；--quick 只取 24 fps，边做边看用，最后一次不要加。
 
 结果在 --work 里：
   compare.png   静止时和原图并排对比
   lines.png     描线断得最多的部件，红色是没有墨线的边
+  spots.png     查出来的具体位置：动起来没有描线的边、被填上颜色的背景，上面是成品，下面是原图同一处
   turn.png      每个滑块推到两头，品红底，看漏缝和断线
   dark.png      同样的姿势，深色底，看白边
   sheet.png     动作全程 24 格；face.png 是同样时刻的脸部放大
@@ -29,7 +30,7 @@ from pack import pack  # noqa: E402
 
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 INK_GOAL, INK_FLOOR = .84, .80
-facts = []
+facts, spots = [], []  # spots：要放大看的具体位置，最后拼进 spots.png
 
 
 def fact(key: str, label: str, value: str, level: str = "ok", hint: str = "") -> None:
@@ -43,6 +44,15 @@ def node(script: str, *values) -> dict:
     if done.returncode:
         raise SystemExit((done.stdout + done.stderr)[-1500:])
     return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def gather(found: list[tuple], reach: int = 50) -> list[list[tuple]]:
+    """（大小，时间，x，y）按位置归成一处一处的，大的在前。"""
+    groups: list[list[tuple]] = []
+    for item in sorted(found, reverse=True):
+        near = next((group for group in groups if abs(group[0][2] - item[2]) <= reach and abs(group[0][3] - item[3]) <= reach), None)
+        groups.append([item]) if near is None else near.append(item)
+    return groups
 
 
 def on_color(image: Image.Image, color) -> Image.Image:
@@ -84,6 +94,32 @@ def check_rest(out: Path, reference: Path, work: Path, stage: list) -> None:
     print(f"  SSIM {ssim:.4f}（要 ≥ 0.985），边缘 F1 {edges:.4f}（要 ≥ 0.99），平均色差 {mean:.2f}（要 ≤ 3）")
     good = ssim >= .985 and edges >= .99 and mean <= 3
     fact("rest", "静止时和原图", f"相似度 {ssim:.1%}，线条重合 {edges:.1%}", "ok" if good else "look" if ssim >= .97 and edges >= .97 else "bad")
+
+
+def check_paper(out: Path, reference: Path, layers: Path, work: Path, stage: list) -> None:
+    """原图是背景、每张图层里也都没有东西，成品却填上了颜色的地方。被线条围住的空当常被当成白布，换个底色就露馅。"""
+    node("render.mjs", "still", out / "rest.html", work / "rest_clear.png")
+    with Image.open(reference) as opened:
+        ref = np.asarray(on_color(opened.convert("RGBA"), (255, 255, 255))).astype(np.int16)
+    height, width = ref.shape[:2]
+    drawn = np.zeros((height, width), np.uint8)
+    for path in sorted(layers.glob("[0-9]*.png")):
+        with Image.open(path) as opened:
+            layer = np.asarray(opened.convert("RGBA"))[..., 3]
+        if layer.shape == drawn.shape:
+            drawn = np.maximum(drawn, layer)
+    rim = np.concatenate([ref[0], ref[-1], ref[:, 0], ref[:, -1]])
+    paper = (np.abs(ref - np.median(rim, axis=0)).max(axis=2) <= 10) & (drawn < 40)
+    left, top = -stage[0], -stage[1]
+    with Image.open(work / "rest_clear.png") as opened:
+        solid = np.asarray(opened.convert("RGBA"))[top:top + height, left:left + width, 3] > 128
+    filled = cv2.erode((paper & solid).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2)
+    total, _, stats, centers = cv2.connectedComponentsWithStats(filled, connectivity=8)
+    found = sorted(((int(stats[i][4]), 0.0, round(centers[i][0]), round(centers[i][1])) for i in range(1, total) if stats[i][4] >= 60), reverse=True)
+    for area, _, x, y in found[:8]:
+        print(f"  ({x}, {y}) 原图这里是背景，成品却有 {area} 像素的颜色")
+        spots.append({"title": f"静止 ({x},{y}) 背景被填色", "time": 0.0, "x": x, "y": y, "what": "原图这里是背景，成品却填上了颜色", "should": "这一块是透明的"})
+    fact("paper", "被填上颜色的背景", "没有" if not found else f"{len(found)} 处，最大 {found[0][0]} 像素", "ok" if not found else "look", "" if not found else "这里该是透明的，看 spots.png")
 
 
 # ---------------------------------------------------------------- 描线
@@ -158,13 +194,28 @@ def check_poses(out: Path, character: dict, work: Path) -> None:
 
 
 # ---------------------------------------------------------------- 动作
+def bare_rims(pixels: np.ndarray) -> list[tuple[int, float, float]]:
+    """外轮廓上往里 5 像素都找不到墨线的地方：（长度，x，y）。整块都没有描线的是星星、光点这类特效，不算。"""
+    alpha = pixels[..., 3]
+    solid = cv2.morphologyEx((alpha > 128).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    rim = solid & ~cv2.erode(solid, np.ones((3, 3), np.uint8)) & 1
+    dark = ((pixels[..., :3].mean(axis=2) < 95) & (alpha > 60)).astype(np.uint8)
+    inked = rim & cv2.dilate(dark, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    _, island = cv2.connectedComponents(solid, connectivity=8)
+    count = island.max() + 1
+    drawn = np.bincount(island[inked > 0], minlength=count) > .6 * np.maximum(1, np.bincount(island[rim > 0], minlength=count))
+    bare = (rim & ~inked & 1) & drawn[island].astype(np.uint8)
+    total, _, stats, centers = cv2.connectedComponentsWithStats(bare, connectivity=8)
+    return [(int(stats[i][4]), *centers[i]) for i in range(1, total) if stats[i][4] >= 6]
+
+
 def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: int, face: list) -> None:
     folder, stage = work / "frames", character["stage"]
     shutil.rmtree(folder, ignore_errors=True)
     node("render.mjs", "frames", out / "idle.html", folder, "--fps", fps, "--duration", seconds + 1 / fps)
     files = sorted(folder.glob("*.png"))
     count, left, top = len(files) - 1, stage[0], stage[1]
-    small, first, touching, holes = [], None, [], {}
+    small, first, touching, holes, bare, pace = [], None, [], {}, [], max(1, round(fps / 12))
     for index, path in enumerate(files):
         with Image.open(path) as opened:
             pixels = np.asarray(opened.convert("RGBA")).astype(np.float32)
@@ -172,6 +223,8 @@ def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: in
         first = pixels if first is None else first
         if max(alpha[0].max(), alpha[-1].max(), alpha[:, 0].max(), alpha[:, -1].max()) > 4:
             touching.append(index)
+        if index % pace == 0:
+            bare += [(size, index / fps, round(x + left), round(y + top)) for size, x, y in bare_rims(pixels)]
         flat = np.dstack([pixels[..., :3] * alpha[..., None] / 255, alpha])
         small.append(cv2.resize(flat, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA))
         total, _, stats, centers = cv2.connectedComponentsWithStats((alpha < 110).astype(np.uint8), connectivity=4)
@@ -185,6 +238,14 @@ def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: in
     seam = int((np.abs(first - last).max(axis=2) > 2).sum())
     fact("loop", "首尾相接", "同一画面" if not seam else f"{seam} 个像素不同", "ok" if not seam else "bad")
     fact("edge", "碰到画布边缘", "没有" if not touching else f"{len(touching)} 帧", "ok" if not touching else "bad", "" if not touching else f"从 {touching[0] / fps:.2f} 秒开始")
+
+    places = gather(bare)
+    for group in places[:8]:
+        size, at, x, y = group[0]
+        times = [item[1] for item in group]
+        print(f"  没有描线的边 {at:.2f} 秒 ({x}, {y}) {size} 像素，{min(times):.1f}～{max(times):.1f} 秒都有")
+        spots.append({"title": f"{at:.2f} 秒 ({x},{y}) 没有描线", "time": round(at, 2), "x": x, "y": y, "what": f"露在外面的边有 {size} 像素没有描线", "should": "有连续的墨线，粗细和旁边一致"})
+    fact("bare", "动起来没有描线的边", "没有" if not places else f"{len(places)} 处，最长 {places[0][0][0]} 像素", "ok" if not places else "look", "" if not places else "描线断了，或者露出了没画边的部分，看 spots.png")
 
     moves = np.array([np.abs(small[i + 1] - small[i]).mean() for i in range(count)])
     middle = float(np.median(moves))
@@ -243,11 +304,35 @@ def contact_sheets(files: list[Path], work: Path, fps: int, stage: list, face: l
         sheet.save(work / f"{name}.png")
 
 
+def spot_sheet(folder: Path, reference: Path, work: Path, fps: int, stage: list) -> None:
+    """每处放大六倍：上面是成品那一刻，下面是原图同一处。"""
+    (work / "spots.png").unlink(missing_ok=True)
+    if not spots:
+        return
+    reach, scale, font = 34, 6, ImageFont.truetype(FONT, 17)
+    side, rows = reach * 2 * scale, -(-min(len(spots), 12) // 6)
+    board = Image.new("RGB", (min(len(spots), 6) * (side + 8) + 8, rows * (side * 2 + 40) + 8), "#20222b")
+    draw = ImageDraw.Draw(board)
+    with Image.open(reference) as opened:
+        ref = on_color(opened.convert("RGBA"), (255, 255, 255))
+    for index, spot in enumerate(spots[:12]):
+        x, y = spot["x"], spot["y"]
+        with Image.open(folder / f"f{round(spot['time'] * fps):04d}.png") as opened:
+            frame = on_color(opened.convert("RGBA"), "#9fc4ee")
+        left, top = 8 + index % 6 * (side + 8), index // 6 * (side * 2 + 40)
+        draw.text((left, top + 5), spot["title"], fill="#f2f2f8", font=font)
+        for row, (image, dx, dy) in enumerate(((frame, stage[0], stage[1]), (ref, 0, 0))):
+            box = (x - dx - reach, y - dy - reach, x - dx + reach, y - dy + reach)
+            board.paste(image.crop(box).resize((side, side), Image.NEAREST), (left, top + 30 + row * (side + 4)))
+    board.save(work / "spots.png")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out")
     parser.add_argument("--ref", required=True)
     parser.add_argument("--work", required=True)
+    parser.add_argument("--layers", default="")
     parser.add_argument("--face", default="")
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args()
@@ -260,12 +345,16 @@ def main() -> int:
     stage = character["stage"]
     left, top, width, height = stage
     face = [float(value) for value in args.face.split(",")] if args.face else [left + width * .25, top + height * .1, left + width * .75, top + height * .5]
+    fps = 24 if args.quick else 60
     check_rest(out, Path(args.ref), work, stage)
+    if args.layers:
+        check_paper(out, Path(args.ref), Path(args.layers), work, stage)
     check_lines(out, character, work)
     check_poses(out, character, work)
-    check_motion(out, character, work, action["frames"] / action["fps"], 24 if args.quick else 60, face)
+    check_motion(out, character, work, action["frames"] / action["fps"], fps, face)
+    spot_sheet(work / "frames", Path(args.ref), work, fps, stage)
     bad = [item for item in facts if item["level"] == "bad"]
-    report = {"facts": facts, "parts": len(character["parts"]), "chains": len((character.get("physics") or {}).get("chains") or {}), "seconds": action["frames"] / action["fps"]}
+    report = {"facts": facts, "spots": spots, "parts": len(character["parts"]), "chains": len((character.get("physics") or {}).get("chains") or {}), "seconds": action["frames"] / action["fps"]}
     (work / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     print("结论：" + ("通过" if not bad else "没通过：" + "、".join(item["label"] for item in bad)))
     return 0

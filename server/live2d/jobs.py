@@ -18,7 +18,7 @@ from PIL import Image, ImageOps
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from server.live2d.planner import ENGINES, PlanError, missing_text, normalize_plan
+from server.live2d.planner import ENGINES, EXTRAS, PlanError, missing_text, normalize_plan
 from server.live2d.store import ROOT, ProjectError, decode_png
 from server.models import Live2DJob
 from utils.file_storage import get_file_storage
@@ -136,7 +136,8 @@ def summary(job: Live2DJob) -> dict:
 
 
 def detail(job: Live2DJob) -> dict:
-    return {**summary(job), "base_url": job_url(job.user_id, job.job_id), "plan": job.plan, "options": job.options or {}, "layers": job.layers, "report": job.report}
+    plan = {"poses": [], **job.plan} if job.plan else job.plan  # 以前列的清单没有动作姿势这一项
+    return {**summary(job), "base_url": job_url(job.user_id, job.job_id), "plan": plan, "options": job.options or {}, "layers": job.layers, "report": job.report}
 
 
 def clean_options(value: Optional[dict], previous: Optional[dict] = None) -> dict:
@@ -204,7 +205,7 @@ def queue(job: Live2DJob, stage: str, *, only: Optional[Iterable[str]] = None, n
         job.plan = normalize_plan(job.plan)
         if stage == "build" and rest_stage(job) != "split":
             raise ProjectError("先拆好图层再制作")
-        ids = {item["id"] for key in ("images", "hints", "expressions") for item in job.plan[key]}
+        ids = {item["id"] for key in ("images", *EXTRAS) for item in job.plan[key]}
         chosen = [item for item in dict.fromkeys(only or []) if item in ids]
         if only is not None and not chosen:
             raise ProjectError("清单里没有要重画的图")

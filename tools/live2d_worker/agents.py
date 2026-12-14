@@ -27,7 +27,7 @@ WEEK_LIMIT = 97.0
 QUIET_SECONDS = 150  # 没有命令在跑，又这么久没有动静，就当作线路断了。写一大段代码最多也只要一百来秒
 ANSWER_SECONDS = 30  # 平常等一次回答的时间。断线那一段里，这么多仍算在制作里
 OFFLINE = "线路断了，正在等它恢复。干等的时间不算在制作里"
-AGY_HOST = "daily-cloudcode-pa.googleapis.com"  # agy 连的地址，用来看线路通不通
+AGY_HOST, CODEX_HOST = "daily-cloudcode-pa.googleapis.com", "chatgpt.com"  # 连的地址，用来看线路通不通
 AGY_QUIET = 330  # agy 想得久，一次回答见过 171 秒；它自己等满 5 分钟才当作断了
 AGY_RESUMES = 8  # agy 断线时只重试两分多钟就放弃。停下以后，最多接着原来的对话再来几次
 AGY_EMPTY = (99.0, 99.0)  # agy 停下来以后，5 小时或每周额度用到这里就算用完，等恢复再接着做
@@ -35,6 +35,8 @@ AGY_COUNT = 600  # 隔多少秒记一次 agy 用掉的额度
 LIVE_SECONDS = 20  # 问实时额度最多等多久
 LINE_SECONDS, RETRY_SECONDS = 5, 15  # 断线时隔多久看一次通了没有；线路通着却出错时，第一次隔多久再试
 MAX_WAITS = 6
+ASK_EFFORT, ASK_TRIES = "high", 3
+ASK_SECONDS = 900  # 另开对话问一次最多等多久。看二十张图、想一阵，平常两三分钟
 READABLE = (settings.DATA / "codex-cli", settings.CHROME.parent, settings.PYTHON, settings.NODE_MODULES, settings.EXAMPLE)
 
 
@@ -230,6 +232,13 @@ class Run:
     reply: str = ""
     cut_short: str = ""  # 没有做完就停了的原因；交出去的是最近一次完整的版本
     prompt: str = ""  # 让它接着改已经交过的那一版时，要对它说的话；说过就清掉
+    made: bool = False  # 这一轮 AI 已经说做完了，等着检查和挑毛病
+    request: str = ""  # 正在照着改的那张单子；中途断了要再说一遍
+    rounds: int = 0  # 交回去改过几轮
+    flaws: list = field(default_factory=list)  # 最近一次挑出来的毛病
+    found: int = 0  # 一共挑出过多少处
+    looked: bool = False  # flaws 说的是不是现在这一版：改过以后、还没有再看时不是
+    unseen: str = ""  # 没有看成的原因
     notes: list = field(default_factory=list)
 
     @classmethod
@@ -504,12 +513,12 @@ def reachable(host: str) -> bool:
         return False
 
 
-def wait_for_line(session: Session, host: str) -> None:
+def wait_for_line(task: Task, run: Run, host: str) -> None:
     """等线路恢复。干等的时间另外记，不算在制作里。"""
-    run, began, before = session.run, time.monotonic(), session.run.stalled
+    began, before = time.monotonic(), run.stalled
     while not reachable(host):
-        session.task.check()
-        session.task.say(OFFLINE)
+        task.check()
+        task.say(OFFLINE)
         time.sleep(LINE_SECONDS)
         run.stalled = before + (time.monotonic() - began) / 60
         run.save()
@@ -518,6 +527,12 @@ def wait_for_line(session: Session, host: str) -> None:
 def agy_model(options: dict) -> str:
     """这一次由哪个模型来做。"""
     return settings.AGY_MODELS.get(options.get("model"), settings.AGY_MODEL)
+
+
+def looking_model(model: str) -> str:
+    """看图挑毛病用同一个模型的 medium 档：实测和 xhigh 找到的一样多，十五分钟变四分钟。"""
+    name, _, effort = model.rpartition("-")
+    return f"{name}-medium" if effort in ("low", "high", "xhigh", "max") else model
 
 
 def agy_command(run: Run, workdir: Path, prompt: str, model: str) -> list[str]:
@@ -605,9 +620,90 @@ def run_agy(session: Session, prompt: str) -> None:
         if reachable(AGY_HOST):  # 线路是通的，多半是对方一时忙，隔一会儿再试
             pause(session.task, min(300, RETRY_SECONDS * 2 ** failures))
         else:
-            wait_for_line(session, AGY_HOST)
+            wait_for_line(session.task, run, AGY_HOST)
         failures += 1
         prompt = "刚才断线了。先看一眼 work/ 和 out/ 现在的样子，从停下的地方接着做完。"
+
+
+def ask(task: Task, run: Run, folder: Path, prompt: str, pictures: list[Path], shape: dict) -> dict:
+    """另开一个对话问一次：只看得到给它的图，不知道成品是怎么做出来的。回答是照 shape 填好的 JSON。
+    由谁制作就问谁，用的是同一份额度，也一起记账：没有余额可花时先等额度恢复，断线了等线路恢复再问。"""
+    options, by_agy = task.job["options"], task.job["options"].get("agent") == "agy"
+    allowance = float(options.get("credits") or 0)
+    meter = (lambda: agy_quota(agy_model(options))) if by_agy else live_quota
+    before = meter() or (None if by_agy else last_quota())
+    if before and not by_agy and before.used_up() and run.credits >= allowance:
+        wait_for_quota(task, before, allowance if 0 < allowance <= run.credits else 0)
+        before = meter()
+    if before and by_agy and before.used_up(*AGY_EMPTY):
+        wait_for_quota(task, before, ask=meter, limits=AGY_EMPTY)
+        before = meter()
+    began, waited = time.monotonic(), run.stalled
+    try:
+        for attempt in range(ASK_TRIES):
+            try:
+                return ask_once(options, folder, prompt, pictures, shape, task.stopped)
+            except AgentError as problem:
+                task.check()
+                print(f"[{task.id}] 看图的人没有回答：{problem}", flush=True)
+                if attempt == ASK_TRIES - 1:
+                    raise
+                if reachable(AGY_HOST if by_agy else CODEX_HOST):
+                    pause(task, RETRY_SECONDS * (attempt + 1))
+                else:
+                    wait_for_line(task, run, AGY_HOST if by_agy else CODEX_HOST)
+    finally:
+        run.minutes += max(0.0, (time.monotonic() - began) / 60 - (run.stalled - waited))
+        after = meter()
+        if before and after:
+            run.window, run.week = run.window + max(0, after.used - before.used), run.week + max(0, after.week - before.week)
+            if before.balance is not None and after.balance is not None:
+                run.credits += max(0.0, before.balance - after.balance)
+        run.save()
+
+
+def ask_once(options: dict, folder: Path, prompt: str, pictures: list[Path], shape: dict, stopped: Callable[[], bool] = lambda: False) -> dict:
+    folder.mkdir(parents=True, exist_ok=True)
+    answer, log, by_agy = folder / "answer.json", folder / "ask.jsonl", options.get("agent") == "agy"
+    answer.unlink(missing_ok=True)
+    if by_agy:
+        listed = "\n".join(f"{index}. {path.relative_to(folder)}" for index, path in enumerate(pictures, 1))
+        prompt += f"\n\n图都在当前目录，按次序一张张打开看：\n{listed}\n\n只回复一个 JSON 对象，不要代码块标记，不要别的话，格式照这个 JSON Schema：\n{json.dumps(shape, ensure_ascii=False)}"
+        command, variables = agy_command(Run(folder / "run.json"), folder, prompt, looking_model(agy_model(options))), {"PATH": "/usr/bin:/bin"}
+    else:
+        (folder / "shape.json").write_text(json.dumps(shape, ensure_ascii=False), encoding="utf-8")
+        command = ["node", settings.CODEX, "exec", "-m", settings.CODEX_MODEL, "-c", f'model_reasoning_effort="{ASK_EFFORT}"', "-c", 'approval_policy="never"', "--skip-git-repo-check", "--ephemeral", "--disable", "image_generation", "--disable", "hooks", "--disable", "apps", "--json", "--output-schema", folder / "shape.json", "--output-last-message", answer]
+        for path in pictures:
+            command += ["-i", str(path)]
+        command, variables = [*command, "-"], {**environment(folder), "CODEX_HOME": str(settings.CODEX_HOME)}
+    scope, began = f"live2d-agent-{uuid.uuid4().hex[:12]}", time.monotonic()
+    with open(log, "wb") as events, open(folder / "ask_errors.txt", "wb") as errors:
+        process = subprocess.Popen(scoped(command, scope), cwd=folder, env=variables, stdin=subprocess.PIPE, stdout=events, stderr=errors, start_new_session=True)
+        try:
+            with contextlib.suppress(BrokenPipeError):
+                process.stdin.write(b"" if by_agy else prompt.encode("utf-8"))
+                process.stdin.close()
+            while process.poll() is None and not stopped() and time.monotonic() - began < ASK_SECONDS:
+                time.sleep(.5)
+        finally:
+            kill(process)
+            sweep_scope(scope)
+    text, problem = answer.read_text(encoding="utf-8") if answer.is_file() else "", ""
+    for line in Tail(log).lines():
+        with contextlib.suppress(ValueError, AttributeError):
+            event = json.loads(line)
+            result = event.get("result") if event.get("event") == "result" else None
+            if result:
+                text, problem = result.get("response") or text, result.get("error") or ""
+            elif event.get("type") in ("turn.failed", "error"):
+                problem = str((event.get("error") or {}).get("message") or event.get("message") or "")
+    found = text[text.find("{"):text.rfind("}") + 1]
+    try:
+        reply = json.loads(found)
+    except ValueError:
+        late = time.monotonic() - began >= ASK_SECONDS
+        raise AgentError(" ".join((problem or ("等了太久" if late else f"没有回答，退出码 {process.returncode}")).split())[:200]) from None
+    return reply
 
 
 def pause(task: Task, seconds: float) -> None:

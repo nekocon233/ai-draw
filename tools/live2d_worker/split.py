@@ -1,4 +1,4 @@
-"""拆层：照清单把角色拆成和原图逐像素对齐的透明图层，再画补画图和表情图。
+"""拆层：照清单把角色拆成和原图逐像素对齐的透明图层，再画补画图、表情图和动作姿势图。
 
 每张图用哪种方法写在清单里。混合方式下，本地模型拆得不好的会自动改用 Nano Banana 重画。画好一张就交一张，
 中途停下或制作服务重启，画好的都还在，接着画剩下的。
@@ -16,12 +16,13 @@ import seethrough
 from task import Stopped, Task
 
 Layer = tuple[dict, np.ndarray]
-CHANGE_LIMIT = {"hint": .45, "expression": .12}  # 补画图去掉一样东西，改动大；表情图只该动脸
+EXTRAS = {"hints": "hint", "expressions": "expression", "poses": "pose"}  # 清单里的字段，和画好以后记的种类
+CHANGE_LIMIT = {"hint": .45, "expression": .12, "pose": .25}  # 补画图去掉一样东西，改动大；表情图只该动脸；姿势图只该动一条手臂
 
 
 def wanted(plan: dict) -> tuple[list[dict], list[dict]]:
-    """要画的图层，和要画的补画图、表情图。"""
-    extras = [{**item, "kind": kind} for key, kind in (("hints", "hint"), ("expressions", "expression")) for item in plan[key] if item["use"]]
+    """要画的图层，和要画的补画图、表情图、姿势图。以前的清单里没有姿势图。"""
+    extras = [{**item, "kind": kind} for key, kind in EXTRAS.items() for item in plan.get(key) or [] if item["use"]]
     return [item for item in plan["images"] if item["use"]], extras
 
 

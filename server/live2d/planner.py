@@ -1,4 +1,4 @@
-"""看图列清单：一张角色图要拆成哪些图层、补画哪些被挡住的地方、准备哪些表情、待机演什么。
+"""看图列清单：一张角色图要拆成哪些图层、补画哪些被挡住的地方、准备哪些表情和手势、待机演什么。
 
 清单由大模型写，用户在界面里改，制作服务照着画。normalize_plan 对两边来的数据用同一套规则。
 """
@@ -20,12 +20,13 @@ SPLITS = ("none", "pair", "face")
 IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,30}")
 MAX_IMAGES = 30
 MAX_EXTRAS = 12
+EXTRAS = ("hints", "expressions", "poses")  # 在原图上只改一处的图：补画、表情、动作姿势
 # 清单有几千字，比其他看图任务慢得多
 REPLY_SECONDS = 420
 
 SYSTEM = """你是资深 2D 角色动画师，做过很多 Live2D 级别的立绘拆件。现在要把一张角色立绘做成会动的待机动画，你负责第一步：看图列清单。
 
-后面的流程是：画图模型照清单把每一部分单独画成完整的图层（被挡住的地方补画完整），另外画几张只改一处的补画图和表情图；然后动画师沿墨线剪成 60～100 个部件，绑骨架、接弹簧、排待机动作。
+后面的流程是：画图模型照清单把每一部分单独画成完整的图层（被挡住的地方补画完整），另外画几张只改一处的补画图、表情图和动作姿势图；然后动画师沿墨线剪成 60～100 个部件，绑骨架、接弹簧、排待机动作。
 
 只输出一个 JSON 对象，不要代码块标记，不要解释。左右一律按画面说，不按角色自己的左右手。全部用简体中文，id 用小写英文。
 
@@ -37,6 +38,7 @@ SYSTEM = """你是资深 2D 角色动画师，做过很多 Live2D 级别的立�
 - images：要单独画的图层，10～18 张。
 - hints：补画图，1～3 张。在原图上只去掉一样东西，露出它后面的东西。
 - expressions：只改脸的表情图，3～5 张；动作里用到的小道具也放在这里，最多 1 个。
+- poses：动作姿势图，0～2 张。story 里手或手臂要摆出原图没有的样子时（揉眼、捂嘴、挥手、扶帽子、拿起东西），每个手势一张，动画师照着它剪手；用不到手就给空数组。
 - parts：动画师最后至少要分开的部件，数组，10～18 项。每项写一个部位怎么分，例如“双马尾左右各 4 件：上段、中段、外侧尖梢、内侧尖梢”，不要一件写一项。总数 50～80 件，头部占一半以上：头发、脸、衣摆、手这些会动的分细；踩在地上的鞋、整块的武器和镜框不用再拆。
 - story：待机动作，6～8 拍，总长 10 秒左右。
 
@@ -53,6 +55,7 @@ images 每项：{"id", "title", "draw", "skip", "split", "labels", "hair", "seet
 
 hints 每项：{"id", "title", "ask"}，ask 写“只去掉……，露出……”，再列出必须保持不变的东西。有刘海就一定要有一张去掉刘海、鬓发和呆毛的。
 expressions 每项：{"id", "title", "ask"}，ask 写“只改……：……”。一定要有自然闭眼（id 为 closed）。其余按 story 的需要挑，例如微笑、吃惊、害羞、打喷嚏，嘴型要各不相同。小道具的 ask 写“只在画面空白处加一个……，完全不碰到角色”。
+poses 每项：{"id", "title", "ask"}，画的是动作做到头的那一刻。ask 写“只改画面左边（或右边）的那条手臂和手：……”，写清楚肘怎么弯、手停在哪里、手指什么样子、挡在什么前面、袖口有什么；接着写“原来垂着的那条手臂不要再画，露出它后面的……”；最后写明头的位置和角度、脸、头发、身体、另一条手臂和腿都不动。表情另外有图，这里不要改脸。手指要自然，和动作的力气相配。
 
 story 每项：{"time": "0～2.3 秒", "text": "……"}。这是待机，不是过场动画：动作小而准，脚不离开原地，最后一拍要回到开头。给角色一个符合性格的小情节，用眼睛、耳朵、头、头发、衣服来演；先后顺序是眼睛先动、头跟上、身体最后。开头两拍是安静站着：呼吸、眨眼、头发衣服轻轻飘。"""
 
@@ -71,8 +74,9 @@ EXAMPLE = {
         {"id": "sneeze", "title": "打喷嚏", "ask": "只改这个角色的脸：正在打喷嚏的那一瞬间，两只眼睛用力闭紧，眉毛皱起来，嘴巴张开成一个小椭圆，能看到深红色口腔。头不要转动"},
         {"id": "leaf", "title": "道具：枫叶", "ask": "只在画面右边的空白处加一片小小的橙红色枫叶，粗黑描边，画风和角色一样，大小和角色的一只眼睛差不多，完全不碰到角色"},
     ],
+    "poses": [{"id": "rub_nose", "title": "蹭鼻子", "ask": "只改画面右边的那条手臂和手：肘部弯起来，手抬到鼻子下面，手指松松地握着，用手背轻轻蹭鼻尖；手和前臂挡在围巾和脸的前面，袖口的绑带都在。原来垂着的那条手臂不要再画，露出它后面的上衣、腰带和尾巴。头的位置和角度、脸、头发、身体、画面左边的手臂、刀和腿都不动"}],
     "parts": ["狐耳左右各两件：耳廓、耳根绒毛", "围巾一圈、围巾飘带"],
-    "story": [{"time": "0～2.3 秒", "text": "装酷站着：两次呼吸，尾巴慢慢扫一下，围巾飘着，眨一次眼"}, {"time": "4.4～5.4 秒", "text": "枫叶落在鼻尖：对眼看它，眉毛一高一低，头轻轻抖两下"}],
+    "story": [{"time": "0～2.3 秒", "text": "装酷站着：两次呼吸，尾巴慢慢扫一下，围巾飘着，眨一次眼"}, {"time": "4.4～5.4 秒", "text": "枫叶落在鼻尖：对眼看它，眉毛一高一低，头轻轻抖两下"}, {"time": "6.8～8 秒", "text": "打完喷嚏，用画面右边的手背蹭一下鼻子，再若无其事地放下来"}],
 }
 
 
@@ -144,14 +148,14 @@ def normalize_plan(data: Any, draft: bool = False) -> dict:
     story = [{"time": _text(beat.get("time"), 24), "text": _text(beat.get("text"), 400)} for beat in data.get("story") or [] if isinstance(beat, dict) and (draft or _text(beat.get("text"), 400))][:14]
     return {
         "suitable": data.get("suitable") is not False, "problems": _texts(data.get("problems") or [], 160, 8), "name": _text(data.get("name"), 20),
-        "character": _texts(data.get("character") or [], 500, 14), "images": images, "hints": extras("hints", "hint"), "expressions": extras("expressions", "expression"),
+        "character": _texts(data.get("character") or [], 500, 14), "images": images, "hints": extras("hints", "hint"), "expressions": extras("expressions", "expression"), "poses": extras("poses", "pose"),
         "parts": _texts(data.get("parts") or [], 240, 90), "story": story,
     }
 
 
 def missing_text(plan: dict) -> Optional[str]:
     """要画、但还没写清楚画什么的第一张。"""
-    for item in [*plan["images"], *plan["hints"], *plan["expressions"]]:
+    for item in [*plan["images"], *(item for key in EXTRAS for item in plan.get(key) or [])]:
         if item["use"] and not (item["title"] and item.get("draw", item.get("ask"))):
             return f"“{item['title'] or '没有名字的一张'}”还没写要画什么"
     return None
@@ -172,7 +176,7 @@ def make_plan(image: str, wish: str = "", model: Optional[LanguageModel] = None)
     """image 是 data URL。wish 是用户对动作的要求。"""
     ask = f"输出格式示例（另一个角色，内容有删节）：\n{json.dumps(EXAMPLE, ensure_ascii=False)}\n\n请为附图里的角色写一份完整的清单。"
     if wish.strip():
-        ask += f"\n\n用户对待机动作的要求，story 和 expressions 要照着来：{wish.strip()[:600]}"
+        ask += f"\n\n用户对待机动作的要求，story、expressions 和 poses 要照着来：{wish.strip()[:600]}"
     model = model or LanguageModel()
     last: Optional[Exception] = None
     for _ in range(2):

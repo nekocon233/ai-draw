@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { Button, Checkbox, Input, InputNumber, Segmented, Select, Switch } from 'antd';
 import { DeleteOutlined, PlusOutlined, RightOutlined } from '@ant-design/icons';
 import { useJobs } from './jobStore';
-import { addExtra, addImage, ENGINE_LABEL, engineOf, estimateSplit, minutesText, MODES, patchExtra, patchImage, planProblem, withSplit, type JobDetail, type Mode, type Plan, type PlanExtra, type PlanImage } from './plan';
+import { addExtra, addImage, ENGINE_LABEL, engineOf, estimateSplit, minutesText, MODES, patchExtra, patchImage, planProblem, withSplit, type ExtraKey, type JobDetail, type Mode, type Plan, type PlanExtra, type PlanImage } from './plan';
 
 const edit = (change: (plan: Plan) => Plan) => useJobs.getState().editPlan(change);
 const Field = ({ label, children }: { label: string; children: ReactNode }) => <label className="l2d-create-field"><span>{label}</span>{children}</label>;
@@ -45,7 +45,7 @@ function ImageRow({ image, mode, open, onToggle }: { image: PlanImage; mode: Mod
   );
 }
 
-function ExtraRow({ kind, extra, open, onToggle }: { kind: 'hints' | 'expressions'; extra: PlanExtra; open: boolean; onToggle: () => void }) {
+function ExtraRow({ kind, extra, open, onToggle }: { kind: ExtraKey; extra: PlanExtra; open: boolean; onToggle: () => void }) {
   const set = (change: Partial<PlanExtra>) => edit(plan => patchExtra(plan, kind, extra.id, change));
   return (
     <Row open={open} onToggle={onToggle} use={extra.use} onUse={use => set({ use })} title={extra.title} text={extra.ask}>
@@ -104,7 +104,7 @@ export default function PlanStep({ job, plan }: { job: JobDetail; plan: Plan }) 
     await useJobs.getState().start({ stage: 'split' });
     setBusy(false);
   };
-  const extras = (key: 'hints' | 'expressions', title: string, hint: string) => (
+  const extras = (key: ExtraKey, title: string, hint: string) => (
     <section className="l2d-plan-section">
       <header><h2>{title}</h2><small>{hint}</small><Button size="small" type="text" icon={<PlusOutlined />} onClick={() => add(current => addExtra(current, key))}>加一张</Button></header>
       <ul>{plan[key].map(extra => <ExtraRow key={extra.id} kind={key} extra={extra} open={open === extra.id} onToggle={() => toggle(extra.id)} />)}</ul>
@@ -129,6 +129,7 @@ export default function PlanStep({ job, plan }: { job: JobDetail; plan: Plan }) 
         </section>
         {extras('hints', '补画', '去掉一样东西，看清它后面')}
         {extras('expressions', '表情和道具', '动作里要用到的')}
+        {extras('poses', '动作姿势', '手和手臂做动作时的样子，AI 照着剪')}
 
         <section className="l2d-plan-section">
           <header><h2>待机演什么</h2><small>做的时候还能改关键帧</small><Button size="small" type="text" icon={<PlusOutlined />} onClick={() => edit(current => ({ ...current, story: [...current.story, { time: '', text: '' }] }))}>加一拍</Button></header>

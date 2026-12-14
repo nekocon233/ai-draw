@@ -8,6 +8,8 @@ export type JobStatus = 'planning' | 'review' | 'queued' | 'running' | 'done' | 
 
 export interface PlanImage { id: string; title: string; draw: string; skip: string; split: 'none' | 'pair' | 'face'; labels: string[]; hair: boolean; seethrough: string[]; engine: Engine; z: number; use: boolean }
 export interface PlanExtra { id: string; title: string; ask: string; use: boolean }
+/** 在原图上只改一处的图：补画、表情、动作姿势。 */
+export type ExtraKey = 'hints' | 'expressions' | 'poses';
 export interface Beat { time: string; text: string }
 export interface Plan {
   suitable: boolean;
@@ -17,13 +19,14 @@ export interface Plan {
   images: PlanImage[];
   hints: PlanExtra[];
   expressions: PlanExtra[];
+  poses: PlanExtra[];
   parts: string[];
   story: Beat[];
 }
 
 export interface Check { ok: boolean; why?: string }
 export interface Layer { name: string; item: string; label: string; z: number; engine: Engine | 'manual'; file: string | null; check: Check; note?: string; box?: [number, number, number, number]; size?: [number, number] }
-export interface Extra { id: string; kind: 'hint' | 'expression'; title: string; file: string | null; check: Check }
+export interface Extra { id: string; kind: 'hint' | 'expression' | 'pose'; title: string; file: string | null; check: Check }
 export interface Layers { layers: Layer[]; extras: Extra[]; score?: { different: number; missing: number } | null; missing?: string | null; preview?: string | null }
 
 export interface Quota { used: number; resets_at: number | null; week: number; week_resets_at: number | null; balance: number | null }
@@ -32,7 +35,7 @@ export interface Options { mode: Mode; agent: 'astra' | 'agy'; effort?: Effort; 
 export interface Progress { text?: string; percent?: number; notes?: string[]; usage?: { minutes?: number; credits?: number } }
 
 export interface Fact { id: string; label: string; value: string; level: 'ok' | 'look' | 'bad'; hint?: string }
-export interface Report { facts?: Fact[]; parts?: number; chains?: number; seconds?: number; minutes?: number; stalled?: number; week?: number; credits?: number; agent?: string; effort?: string; model?: string; summary?: string; cut_short?: string; images?: Record<string, string> }
+export interface Report { facts?: Fact[]; parts?: number; chains?: number; seconds?: number; minutes?: number; stalled?: number; week?: number; credits?: number; agent?: string; effort?: string; model?: string; summary?: string; cut_short?: string; flaws?: string[]; images?: Record<string, string> }
 
 export interface JobSummary {
   job_id: string;
@@ -64,9 +67,9 @@ const MINUTES = { model: 2.5, layer: 2.2, extra: 1.4 };
 export const BUILD_MINUTES = 55;
 
 export const EFFORTS: { id: Effort; hint: string }[] = [
-  { id: 'max', hint: `推荐。实测约 ${BUILD_MINUTES} 分钟，几乎用满 5 小时额度，约占每周额度的 15%；全扣余额约 400 点` },
+  { id: 'max', hint: `推荐。实测约 ${BUILD_MINUTES} 分钟，几乎用满 5 小时额度，约占每周额度的 18%；全扣余额约 500 点` },
   { id: 'xhigh', hint: '实测过一次，时间和用量跟 max 差不多' },
-  { id: 'high', hint: '实测过一次，约 47 分钟，用量跟 max 一样，没有省' },
+  { id: 'high', hint: '实测过一次，用量跟 max 差不多，没有省' },
 ];
 
 /** 制作服务记下的是模型的完整编号，给人看时换成名字。 */
@@ -77,10 +80,14 @@ export const working = (job: Pick<JobSummary, 'status'>) => job.status === 'plan
 /** 这张图实际用哪种方法画。整体选了一种时，各张自己的设置先不管用。 */
 export const engineOf = (image: PlanImage, mode: Mode): Engine => mode === 'mixed' ? image.engine : mode;
 
+const EXTRAS: Record<ExtraKey, { id: string; title: string }> = { hints: { id: 'hint', title: '去掉……' }, expressions: { id: 'expression', title: '新表情' }, poses: { id: 'pose', title: '新姿势' } };
+export const extrasOf = (plan: Plan): PlanExtra[] => [...plan.hints, ...plan.expressions, ...plan.poses];
+export const EXTRA_LABEL: Record<Extra['kind'], string> = { hint: '补画', expression: '表情', pose: '姿势' };
+
 /** 清单里要画、但还没有画出来的。 */
 export function remaining(plan: Plan, layers: Layers | null): { images: PlanImage[]; extras: PlanExtra[] } {
   const drawn = new Set([...(layers?.layers ?? []).filter(layer => layer.file).map(layer => layer.item), ...(layers?.extras ?? []).filter(extra => extra.file).map(extra => extra.id)]);
-  return { images: plan.images.filter(item => item.use && !drawn.has(item.id)), extras: [...plan.hints, ...plan.expressions].filter(item => item.use && !drawn.has(item.id)) };
+  return { images: plan.images.filter(item => item.use && !drawn.has(item.id)), extras: extrasOf(plan).filter(item => item.use && !drawn.has(item.id)) };
 }
 
 export function estimateSplit(plan: Plan, mode: Mode, layers: Layers | null): { local: number; remote: number; minutes: number } {
@@ -119,7 +126,7 @@ export function quotaText(quota: Quota | null | undefined): string {
 
 /** 改清单里的一张。清单都是不可变数据，没动到的保持原引用。 */
 export const patchImage = (plan: Plan, id: string, change: Partial<PlanImage>): Plan => ({ ...plan, images: plan.images.map(item => item.id === id ? { ...item, ...change } : item) });
-export function patchExtra(plan: Plan, key: 'hints' | 'expressions', id: string, change: Partial<PlanExtra>): Plan {
+export function patchExtra(plan: Plan, key: ExtraKey, id: string, change: Partial<PlanExtra>): Plan {
   return { ...plan, [key]: plan[key].map(item => item.id === id ? { ...item, ...change } : item) };
 }
 
@@ -130,7 +137,7 @@ export function withSplit(image: PlanImage, split: PlanImage['split']): PlanImag
 }
 
 export function freshId(plan: Plan, prefix: string): string {
-  const taken = new Set([...plan.images, ...plan.hints, ...plan.expressions].map(item => item.id));
+  const taken = new Set([...plan.images, ...extrasOf(plan)].map(item => item.id));
   for (let index = 1; ; index++) if (!taken.has(`${prefix}_${index}`)) return `${prefix}_${index}`;
 }
 
@@ -139,16 +146,16 @@ export function addImage(plan: Plan): { plan: Plan; id: string } {
   return { id, plan: { ...plan, images: [...plan.images, { id, title: '新图层', draw: '', skip: '', split: 'none', labels: ['新图层'], hair: false, seethrough: [], engine: 'nanobanana', z: 5, use: true }] } };
 }
 
-export function addExtra(plan: Plan, key: 'hints' | 'expressions'): { plan: Plan; id: string } {
-  const id = freshId(plan, key === 'hints' ? 'hint' : 'expression');
-  return { id, plan: { ...plan, [key]: [...plan[key], { id, title: key === 'hints' ? '去掉……' : '新表情', ask: '', use: true }] } };
+export function addExtra(plan: Plan, key: ExtraKey): { plan: Plan; id: string } {
+  const id = freshId(plan, EXTRAS[key].id);
+  return { id, plan: { ...plan, [key]: [...plan[key], { id, title: EXTRAS[key].title, ask: '', use: true }] } };
 }
 
 /** 开始之前要补的内容。 */
 export function planProblem(plan: Plan): string | null {
   const images = plan.images.filter(item => item.use);
   if (!images.length) return '至少要留一张图层';
-  const blank = images.find(item => !item.title.trim() || !item.draw.trim()) ?? [...plan.hints, ...plan.expressions].find(item => item.use && (!item.title.trim() || !item.ask.trim()));
+  const blank = images.find(item => !item.title.trim() || !item.draw.trim()) ?? extrasOf(plan).find(item => item.use && (!item.title.trim() || !item.ask.trim()));
   return blank ? `“${blank.title.trim() || '没有名字的一张'}”还没写要画什么` : null;
 }
 
