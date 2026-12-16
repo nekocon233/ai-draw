@@ -20,6 +20,8 @@ import { buildSessionSections, type SessionSection } from '../utils/sessionGroup
 import { AccountMenu } from './StatusBar';
 import { StudioIcon } from '../features/live2d/icons';
 import { useStudio } from '../features/live2d/store';
+import { StyleIcon } from '../features/style/icons';
+import { useStyle } from '../features/style/store';
 import './ChatSessionSidebar.css';
 
 function SidebarToggleIcon({ collapsed }: { collapsed: boolean }) {
@@ -433,6 +435,12 @@ export default function ChatSessionSidebar() {
             <Button className="new-chat-button create-group-button" type="text" icon={<StudioIcon />}
               onClick={() => useStudio.getState().openStudio()} aria-label="Live2D Studio">
               <span className="new-chat-label">Live2D Studio</span>
+            </Button>
+          </Tooltip>
+          <Tooltip title={sidebarCollapsed && !isMobileOpen ? '风格迁移' : undefined} placement="right">
+            <Button className="new-chat-button create-group-button" type="text" icon={<StyleIcon />}
+              onClick={() => useStyle.getState().openStudio()} aria-label="风格迁移">
+              <span className="new-chat-label">风格迁移</span>
             </Button>
           </Tooltip>
         </header>

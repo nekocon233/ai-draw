@@ -22,7 +22,8 @@
 ## Runtime Model
 
 - `AIDrawService` is the process-global composition root. `server/generation/TaskManager` owns one generation slot with immutable user/session/message/task identity and explicit lifecycle phases. Generation events and snapshots are isolated by user; execution remains single-task.
-- `POST /api/media/generate` schedules work through FastAPI `BackgroundTasks` and returns immediately. There is no durable queue, Redis worker, or retry worker.
+- `POST /api/media/generate` schedules work through FastAPI `BackgroundTasks` and returns immediately. There is no durable queue, Redis worker, or retry worker for generation.
+- Style transfer is the one exception: its `style_candidates` rows are a durable queue worked by `server/style/runner.py` inside the FastAPI process (started and stopped in the lifespan). It runs up to two GPT Image calls at a time, takes turns between users, never uses the generation slot, and puts `running` rows back to `queued` on startup. See the Style Transfer section.
 - Restarting the backend loses active generation tasks. `/api/media/stop` checks task ownership and accepts an optional `task_id`; stopping during result persistence returns 409.
 - Stopping sampling preserves completed artifacts: the coordinator appends them with seeds before emitting `generation_cancelled`; cancelled snapshots carry partial results. Ordinary provider failures still discard uncommitted artifacts. Consecutive identical submissions reuse the last round with `append_results`; immutable task context carries the append mode and result offset, and persistence appends idempotently. The `aidraw` CLI applies the same rule, except that fixed seeds do not make a request different (`tools/aidraw/aidraw_cli/generate.py`, `find_repeat_round`). Explicit edit-and-regenerate keeps replacement semantics.
 - `StateEvent` captures task identity before delivery. Private events require a user recipient; only explicitly allowed public service fields may broadcast. Prompt activity is tracked per user.
@@ -44,6 +45,7 @@
 - `server/api/service.py`: public status/workflow metadata plus authenticated service controls under `/api/service`.
 - `server/api/user.py`: `/api/auth`, `/api/config/user`, history persistence, and reference-image routes.
 - `server/api/session.py`: `/api/chat/sessions`, session configuration, pinning, title summarization, message editing, round deletion, and the per-round outline (`GET /api/chat/sessions/{id}/outline`: prompt excerpt, preset title, workflow and first result URLs; it loads only those columns because legacy reference columns can hold base64).
+- `server/api/style.py`: style transfer projects, reference groups, targets, run and stop under `/api/style` (see Style Transfer).
 - `server/api/__init__.py`: registers all REST routers under the `/api` prefix supplied by `server/main.py`.
 - `server/schemas.py`: shared request/response models, including generation payloads.
 - `server/ai_draw_service.py`: application composition, service controls, prompt generation and ComfyUI utility facade.
@@ -71,6 +73,7 @@
 - `ChatMessage`: user/assistant messages and generation parameters.
 - `GeneratedImage`: generated image or video records despite the historical model name. Its nullable `seed` (BIGINT, idempotent startup DDL) records the seed each result actually used; edits, older results and seedless workflows store NULL.
 - `ReferenceImage`: uploaded user reference media.
+- `StyleProject`, `StyleTarget`, `StyleCandidate`: style transfer projects (reference groups and settings as JSON), the images to convert, and their candidates, which double as the queue. All three are new tables created by `create_all()`; FKs cascade from users and projects.
 - Session configuration contains multi-reference images, optional start/end keyframes and workflow options. Legacy end-frame prompts, loop state, frame counts and frame rate remain as historical database fields only; current generation does not accept or restore them.
 - Sessions and messages also persist width, height and original-size preference. Startup adds their nullable columns with idempotent DDL; missing historical sizes use workflow defaults in the frontend.
 - The selected prompt preset is a JSON snapshot in `chat_sessions.config_prompt_preset` and `chat_messages.prompt_preset` (idempotent DDL); message `content` holds only the user's description.
@@ -134,6 +137,7 @@
 - `frontend/src/features/generation/`: generation store slice, event handling and connection hook. Use the slice actions for task transitions and result refreshes; preserve revision guards against stale responses.
 - `frontend/src/stores/appStore.ts`: primary Zustand state and most current store types.
 - `frontend/src/features/sessionGroups/`: account-scoped group navigation and serialised metadata writes. Refresh sessions, groups and ungrouped collapse state through `refreshSessionNavigation` without switching the composer; pending creates/deletes and revision guards prevent stale reads, and logout invalidates pending work. The sidebar supports group menus and desktop drag-to-group; sessions pin within their group, and top-level new conversations inherit the current conversation's group.
+- `frontend/src/features/style/`: the 风格迁移 full-screen tool (sidebar button, `?style=<project_id>`), opened like Live2D Studio; only one of the two overlays is open at a time. Pure rules (which result to export, filters, estimates, `report.csv`) live in `logic.ts` and are tested in `frontend/tests/styleTransfer.test.ts`.
 - `frontend/src/api/client.ts`: Axios setup, JWT injection, and mixed error-envelope handling.
 - `frontend/src/api/services.ts`: REST methods for auth, sessions, generation, media utilities, and persistence.
 - `frontend/src/api/websocket.ts`: authenticated WebSocket connection, browser connection ID, and reconnect handling.
@@ -198,6 +202,17 @@
 - AI runs are isolated: a Codex permission profile or bwrap limits files to the job folder plus the tools, and a systemd scope blocks local and LAN addresses. Never hand the AI credentials or wider paths. Known gap: agy needs its login to run, so `~/.gemini` is mounted in its sandbox and its commands can read the login and other Antigravity conversations (Codex commands cannot read theirs). Results are re-checked with the worker's own copy of the kit, not the copy the AI could change.
 - After the AI hands in, `critic.py` has a separate, fresh conversation compare zoomed frames with the source and list flaws by second and coordinate; the list goes back to the building conversation for at most two repair rounds (`polish` in `build.py`). A repair that fails more checks is taken back, and a failed look never blocks delivery. Passing `kit/check.py` does not prove that the motion is clean.
 - Plans may contain `poses`: pictures that change only one arm and hand, aligned with the source, so the AI cuts raised hands from them instead of inventing them. Plans saved earlier lack the key.
+
+## Style Transfer
+
+- 风格迁移 converts many old-style images (for example Spine slices) to a new style from 「旧画风 → 新画风」 example pairs, keeping shape and position. It is open to every logged-in account and has no daily cap: the run dialog shows the number of GPT Image calls and an estimate before anything is queued. Details in `docs/style_transfer.md` (Chinese).
+- Only GPT Image is used (`utils/openai_image.py`, called with `max_retries=0` so the runner owns retries). The zero-shot comparison on 2026-12-15 (baseline 1, `/opt/mmg-style-test/`) found Qwen-Image-2.1 edit unusable for this and agy slower with weaker texture.
+- Files live in `uploads/style/{uid}/{project_id}/` (`refs/`, `targets/`, `cands/`, `manual/`), named by content hash. `style` is deliberately not in `USER_SCOPED_ROOTS`; `server/style/store.py` owns cleanup and deleting a project removes the folder.
+- Reference groups are JSON on the project. Uploading an old/new pair splits both images into objects by connected component (`server/style/imaging.py`), pairs them by position and registers scale and offset; pairs whose overlap is below 0.88 (likely redesigned) start disabled. Each request carries the target plus at most three enabled pairs of its group; `server/style/prompt.py` holds the prompt (`VERSION` is recorded on every candidate).
+- Every image is placed on a 1024 white canvas at the group's scale, chosen so old lines are about 8.6 px wide (the 1.25× of baseline 1); examples use the same scale and are cropped to their densest window when too big. Results are moved back if the model shifted the whole picture by 0.5–8 px, cropped back to the original size, given the original alpha (grown 2 px for dark lines only) and defringed.
+- Each candidate is measured against the input (overlap, line offset, kept lines, new lines along cut edges, paint outside the slice, line colour versus the examples) and flagged; the auto pick prefers unflagged candidates with the smallest offset. Export priority is manual fix > user pick > auto pick, built in the browser with the Live2D `zipStore`.
+- Queue rules (`server/style/runner.py`): connection failures requeue without counting and pause the whole queue after three in a row (2–10 min); 5xx and broken images retry three times (30 s, 2 min, 5 min); 429 pauses 5 minutes; other 4xx fail at once. Progress is the private `style_job` event; a stop cancels queued rows and lets running calls finish. A deploy restarts the backend and repeats any running call, so check `style_candidates` for `running` rows before deploying.
+- Group and settings changes are small operations applied to the latest JSON under a row lock (`populate_existing()`), never across an `await`; image work runs in threads.
 
 ## Agent Bridge
 
@@ -283,3 +298,4 @@
 - `server/agent_bridge/`, `server/api/agent.py`, `frontend/src/features/agent/`: agent bridge (tokens, uploads, posted rounds, review gates).
 - `tools/aidraw/` and `skills/aidraw/`: the `aidraw` CLI and the agent skill that uses it.
 - `server/live2d/`, `server/api/live2d*.py`, `frontend/src/features/live2d/`, `tools/live2d_worker/`: Live2D Studio and its host worker.
+- `server/style/`, `server/api/style.py`, `frontend/src/features/style/`: style transfer (风格迁移).

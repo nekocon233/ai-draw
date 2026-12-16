@@ -14,10 +14,13 @@ import ReviewGateBar from './features/agent/ReviewGateBar';
 import JobNotices from './features/live2d/create/JobNotices';
 import { useJobs } from './features/live2d/create/jobStore';
 import { openLinkedStudio, useStudio } from './features/live2d/store';
+import StyleNotices from './features/style/StyleNotices';
+import { openLinkedStyle, useStyle } from './features/style/store';
 import './App.css';
 
 const ResultGrid = lazy(() => import('./components/ResultGrid'));
 const Live2DStudio = lazy(() => import('./features/live2d/Live2DStudio'));
+const StyleStudio = lazy(() => import('./features/style/StyleStudio'));
 
 function AppContent() {
   const chatHistory = useAppStore(state => state.chatHistory);
@@ -25,6 +28,8 @@ function AppContent() {
   const [messageApi, contextHolder] = message.useMessage();
   const [forceLoginOpen, setForceLoginOpen] = useState(!isLoggedIn());
   const studioOpen = useStudio(state => state.open);
+  const styleOpen = useStyle(state => state.open);
+  const overlayOpen = studioOpen || styleOpen;
 
   useGenerationConnection(messageApi);
 
@@ -53,10 +58,15 @@ function AppContent() {
     wsManager.disconnect();
     useAppStore.getState().reset();
     useJobs.getState().reset();
+    useStyle.getState().reset();
   }, apiService.refreshLogin), []);
 
-  // 链接里带 ?live2d= 时直接打开 Studio
-  useEffect(() => { if (isLoggedIn()) openLinkedStudio(); }, []);
+  // 链接里带 ?live2d= 时直接打开 Studio，带 ?style= 时打开风格迁移（两个同时只开一个）
+  useEffect(() => {
+    if (!isLoggedIn()) return;
+    openLinkedStudio();
+    if (!useStudio.getState().open) openLinkedStyle();
+  }, []);
 
   const controlSelectedColor = isDark ? '#6ea8fe' : '#2563eb';
   const controlSelectedHoverColor = isDark ? '#8bb9ff' : '#1d4ed8';
@@ -112,6 +122,7 @@ function AppContent() {
       <AntApp>
         {contextHolder}
         <JobNotices />
+        <StyleNotices />
         <LoginModal
           open={forceLoginOpen}
           onClose={() => {}}
@@ -119,9 +130,9 @@ function AppContent() {
           closable={false}
         />
         <Layout
-          className={`app-layout ${isDark ? 'dark-mode' : 'light-mode'} ${studioOpen ? 'is-behind-studio' : ''}`}
-          inert={forceLoginOpen || studioOpen}
-          aria-hidden={forceLoginOpen || studioOpen}
+          className={`app-layout ${isDark ? 'dark-mode' : 'light-mode'} ${overlayOpen ? 'is-behind-studio' : ''}`}
+          inert={forceLoginOpen || overlayOpen}
+          aria-hidden={forceLoginOpen || overlayOpen}
         >
           <StatusBar />
 
@@ -157,6 +168,11 @@ function AppContent() {
         {studioOpen && !forceLoginOpen && (
           <Suspense fallback={<div className="lazy-component-loading" role="status">正在打开 Live2D Studio...</div>}>
             <Live2DStudio />
+          </Suspense>
+        )}
+        {styleOpen && !studioOpen && !forceLoginOpen && (
+          <Suspense fallback={<div className="lazy-component-loading" role="status">正在打开风格迁移...</div>}>
+            <StyleStudio />
           </Suspense>
         )}
       </AntApp>

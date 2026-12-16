@@ -7,6 +7,7 @@ import { isLoggedIn } from '../../utils/helpers';
 import { createGenerationEventHandler } from './events';
 import { adoptRound, handleAgentBridgeMessage, startAgentBridge, syncSessionTail } from '../agent/connection';
 import { handleLive2dMessage } from '../live2d/create/jobStore';
+import { handleStyleMessage } from '../style/store';
 
 export function useGenerationConnection(messageApi: MessageInstance) {
   useEffect(() => {
@@ -44,6 +45,7 @@ export function useGenerationConnection(messageApi: MessageInstance) {
       // Shares this subscription: wsManager.disconnect() drops every handler at once.
       void handleAgentBridgeMessage(message);
       handleLive2dMessage(message);
+      handleStyleMessage(message);
     });
 
     const loadData = async () => {

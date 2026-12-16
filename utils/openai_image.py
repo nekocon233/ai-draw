@@ -15,10 +15,16 @@ logger = logging.getLogger(__name__)
 class OpenAIImageGenerator:
     """OpenAI 兼容 API 图像生成封装（openai SDK）"""
 
-    def __init__(self, api_key: str, base_url: str, model: str):
+    def __init__(self, api_key: str, base_url: str, model: str,
+                 timeout: Optional[float] = None, max_retries: Optional[int] = None):
         # 延迟导入，避免启动时 import 失败
         from openai import OpenAI
-        self.client = OpenAI(base_url=base_url, api_key=api_key)
+        options = {}
+        if timeout is not None:
+            options["timeout"] = timeout
+        if max_retries is not None:  # 风格迁移自己管重试，不要 SDK 再重试两次
+            options["max_retries"] = max_retries
+        self.client = OpenAI(base_url=base_url, api_key=api_key, **options)
         self.model = model
 
     @staticmethod

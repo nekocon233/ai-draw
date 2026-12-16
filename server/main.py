@@ -14,7 +14,8 @@ from utils.file_storage import get_file_storage
 from server.api import router as api_router
 from server.websocket.routes import router as ws_router, setup_service_callbacks
 from server.ai_draw_service import get_ai_draw_service
-from server.database import init_db
+from server.database import SessionLocal, init_db
+from server.style import runner as style_runner
 from server.middleware import register_exception_handlers
 
 
@@ -40,9 +41,16 @@ async def lifespan(app: FastAPI):
         print(f"[FastAPI] 启动 ComfyUI 服务失败: {e}")
         print("[FastAPI] 可以稍后通过 API 手动启动")
     
+    # 风格迁移的排队：数据库就是队列，重启后接着做，不占生成槽（见 server/style/runner.py）
+    style = style_runner.Runner(SessionLocal, lambda user_id, payload: service.events.user(user_id, "style_job", payload))
+    style_runner.install(style)
+    await style.start()
+
     try:
         yield
     finally:
+        await style.stop()
+        style_runner.install(None)
         unsubscribe_events()
         print("[FastAPI] 正在关闭服务...")
         try:

@@ -279,3 +279,67 @@ class Live2DJob(Base):
     started_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.now, nullable=False)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False, index=True)
+
+
+class StyleProject(Base):
+    """风格迁移工程：参考组（旧画风 → 新画风的样例）和设置存 JSON；目标和候选各一张表。
+    文件在 uploads/style/{用户}/{工程}/，见 server/style/store.py"""
+    __tablename__ = "style_projects"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(String(40), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    revision = Column(Integer, nullable=False, default=1)  # 参考组和设置每改一次加 1
+    settings = Column(JSON, nullable=False, default=dict)  # {count, scale}
+    groups = Column(JSON, nullable=False, default=list)  # [{id, name, notes, examples: [...]}]
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False, index=True)
+
+
+class StyleTarget(Base):
+    """要换画风的一张图。name 是上传时的相对路径，导出时原样使用"""
+    __tablename__ = "style_targets"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_style_target_name"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    target_id = Column(String(40), unique=True, nullable=False, index=True)
+    project_id = Column(String(40), ForeignKey("style_projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    source_file = Column(String(160), nullable=False)  # 工程目录里的原图
+    thumbnail = Column(String(160), nullable=True)
+    lines_file = Column(String(160), nullable=True)  # 旧线图层，「叠旧线」用
+    width = Column(Integer, nullable=False)
+    height = Column(Integer, nullable=False)
+    has_alpha = Column(Boolean, nullable=False, default=True)
+    group_id = Column(String(40), nullable=True)  # 用哪个参考组
+    picked_id = Column(String(40), nullable=True)  # 人工选的候选；空表示用自动挑的
+    manual_file = Column(String(160), nullable=True)  # 用户传的手修版
+    position = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+
+class StyleCandidate(Base):
+    """一张目标的一个候选结果，同时也是排队项：后端进程里的 server/style/runner.py 按 id 顺序做"""
+    __tablename__ = "style_candidates"
+
+    id = Column(Integer, primary_key=True, index=True)
+    candidate_id = Column(String(40), unique=True, nullable=False, index=True)
+    target_id = Column(String(40), ForeignKey("style_targets.target_id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id = Column(String(40), ForeignKey("style_projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    # queued 排队 / running 正在转 / done / failed / cancelled
+    status = Column(String(16), nullable=False, default="queued", index=True)
+    file = Column(String(160), nullable=True)
+    thumbnail = Column(String(160), nullable=True)
+    metrics = Column(JSON, nullable=True)
+    flags = Column(JSON, nullable=True)  # [{code, text}]
+    request = Column(JSON, nullable=True)  # 倍数、参考组、用了哪些样例、提示词版本
+    error = Column(Text, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    retry_at = Column(DateTime, nullable=True)  # 出错后最早什么时候再试
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
