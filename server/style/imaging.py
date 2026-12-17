@@ -3,7 +3,7 @@
 都是纯函数，只依赖 numpy、OpenCV、Pillow 和 scikit-image（后端镜像里都有）。
 画布统一是 1024×1024 白底。指标里的距离和线宽都换算成目标原尺寸的像素（画布像素 ÷ 倍数）。
 做法和门槛来自 2026-12-15 的零样本测试（基线 1）：GPT Image 在 1.25 倍（旧线在画布上约 8.6 px）的画布上，
-轮廓偏移约 1 px，IoU 0.97–0.99。
+轮廓偏移约 1 px，IoU 0.97–0.99。切回原尺寸以后的重合成（颜色、透明边、线）在 compose.py。
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Optional, Sequence
 
 import cv2
 import numpy as np
-from PIL import Image, ImageChops, ImageFilter, ImageOps
+from PIL import Image, ImageOps
 from skimage.morphology import skeletonize
 
 CANVAS = 1024
@@ -403,42 +403,12 @@ def settle(source: np.ndarray, output: np.ndarray, alpha: Optional[np.ndarray], 
 
 
 # ------------------------------------------------------------------ 切回
-def defringe(image: Image.Image, radius: int = 2, passes: int = 4) -> Image.Image:
-    """半透明边上的颜色换成旁边不透明处的颜色，叠到深色底上不出白边。
-    做法同 skills/aidraw/scripts/sprite_tools.py 的 defringe。"""
-    alpha = image.getchannel("A")
-    solid = alpha.point(lambda value: 255 if value >= 250 else 0)
-    bled = image.copy()
-    bled.putalpha(solid)
-    for _ in range(passes):
-        spread = bled.convert("RGBa").filter(ImageFilter.BoxBlur(radius)).convert("RGBA")
-        known = bled.getchannel("A")
-        bled = Image.composite(bled, spread, known.point(lambda value: 255 if value >= 250 else 0))
-        bled.putalpha(ImageChops.lighter(known, spread.getchannel("A").point(lambda value: 255 if value > 0 else 0)))
-    result = Image.composite(bled, image, solid.point(lambda value: 255 - value))
-    result.putalpha(alpha)
-    return result
-
-
-def crop_back(canvas: np.ndarray, placement: Placement, target: Image.Image, keep_alpha: bool) -> Image.Image:
-    """从结果画布截回目标那块，缩回原尺寸，再套上原图的透明通道。
-
-    透明通道向外扩 2 像素：新画风的外轮廓常比原来粗一点，扩出来的那一圈只留深色线条。
-    """
+def crop_region(canvas: np.ndarray, placement: Placement, size: tuple[int, int]) -> Image.Image:
+    """从结果画布截回目标那块，缩回原尺寸。只是模型的原图（RGB，模型的白底照留），
+    成品的透明通道和颜色由 server/style/compose.py 按原图决定。"""
     left, top = placement.offset
     width, height = placement.size
-    region = Image.fromarray(canvas[top:top + height, left:left + width]).resize(target.size, Image.LANCZOS)
-    if not keep_alpha:
-        return region.convert("RGB")
-    colour = np.array(region.convert("RGB"))
-    alpha = np.array(target.convert("RGBA").getchannel("A"))
-    grown = cv2.dilate((alpha > 0).astype(np.uint8), ellipse(5)) > 0
-    ring = grown & (alpha == 0)
-    ring_alpha = np.clip((170.0 - lum(colour)) / 80.0, 0, 1) * 255
-    new_alpha = alpha.astype(np.float32)
-    new_alpha[ring] = ring_alpha[ring]
-    result = Image.fromarray(np.dstack([colour, new_alpha.round().astype(np.uint8)]), "RGBA")
-    return defringe(result)
+    return Image.fromarray(np.ascontiguousarray(canvas[top:top + height, left:left + width])).convert("RGB").resize(size, Image.LANCZOS)
 
 
 # ------------------------------------------------------------------ 指标

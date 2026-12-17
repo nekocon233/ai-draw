@@ -1,5 +1,5 @@
 /** 风格迁移里不依赖界面的规则：用哪张结果、过滤和排序、估时间、导出清单和 report.csv。 */
-import type { Candidate, Counts, Flag, Group, Queue, Target } from './types';
+import type { Candidate, Counts, Flag, Group, PostSettings, Queue, Settings, Target } from './types';
 
 export type ChoiceKind = 'manual' | 'picked' | 'auto' | 'none';
 export interface Choice { kind: ChoiceKind; file: string | null; candidate: Candidate | null }
@@ -120,6 +120,24 @@ export function progressText(counts: Counts, queue: Queue): string | null {
   return `还剩 ${left} 张 · ${durationText(Math.ceil(left / parallel) * (queue.seconds || 45))}`;
 }
 
+export const DEFAULT_POST: PostSettings = { mode: 'compose', colors: 'examples', texture: 0, restore: true };
+
+/** 工程的成品处理设置；旧接口没有这一项时用默认的。 */
+export function postOf(settings: Settings): PostSettings {
+  return { ...DEFAULT_POST, ...settings.post };
+}
+
+/** 顶栏：改了成品处理设置或样例以后，还有几张没按新的重新处理。 */
+export function refiningText(counts: Counts): string | null {
+  return counts.refining ? `按新设置处理中 · 还剩 ${counts.refining} 张` : null;
+}
+
+/** 这张候选里模型画的原图（没有再处理）；和成品是同一张时不算。 */
+export function rawOf(candidate: Candidate | null): string | null {
+  const raw = candidate?.request.raw;
+  return raw && raw !== candidate?.file ? raw : null;
+}
+
 export function metricsText(candidate: Candidate): string {
   const metrics = candidate.metrics;
   if (!metrics) return '';
@@ -157,14 +175,15 @@ function cell(value: string | number | null | undefined): string {
 /** report.csv：每张用了哪个结果、各项指标和问题。带 BOM，Excel 直接打开不乱码。 */
 export function reportCsv(targets: Target[], groups: Group[], includeOriginals: boolean): string {
   const groupName = new Map(groups.map(group => [group.id, group.name]));
-  const header = ['文件', '用的是', '候选编号', '参考组', '重合度', '轮廓偏移(px)', '旧线保留', '切口新线', '画到外面(px²)', '线色', '线宽(px)', '问题'];
+  const header = ['文件', '用的是', '候选编号', '参考组', '重合度', '轮廓偏移(px)', '旧线保留', '切口新线', '画到外面(px²)', '线色', '线宽(px)', '按原图补的线', '问题'];
   const rows = targets.map(target => {
     const choice = choiceOf(target), metrics = choice.candidate?.metrics;
     const kind = choice.file ? choice.kind : includeOriginals ? 'original' : 'missing';
     return [
       target.name, KIND_TEXT[kind], choice.candidate?.candidate_id ?? '', groupName.get(target.group_id ?? '') ?? '',
       metrics?.iou ?? '', metrics?.line_shift ?? '', metrics?.kept ?? '', metrics?.cut_ink ?? '', metrics?.extra_area ?? '',
-      metrics?.ink ?? '', metrics?.line_width ?? '', (choice.candidate?.flags ?? []).map(flag => flag.text).join('；'),
+      metrics?.ink ?? '', metrics?.line_width ?? '', choice.candidate?.request.post_info?.restored ?? '',
+      (choice.candidate?.flags ?? []).map(flag => flag.text).join('；'),
     ];
   });
   return '﻿' + [header, ...rows].map(row => row.map(cell).join(',')).join('\r\n') + '\r\n';

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import asdict
 from typing import Iterable, Optional
 
 from sqlalchemy.orm import Session
 
 from server.models import StyleCandidate, StyleProject, StyleTarget
-from server.style import imaging, store
+from server.style import compose, imaging, store
 from server.style.prompt import MAX_PAIRS
 
 STATUSES = ("queued", "running", "done", "failed")
@@ -83,13 +84,74 @@ def target_view(target: StyleTarget, candidates: list[StyleCandidate], scales: d
     }
 
 
-def counts(db: Session, project_id: str) -> dict:
-    rows = db.query(StyleCandidate.status, StyleCandidate.target_id).filter(StyleCandidate.project_id == project_id).all()
+def counts(db: Session, project: StyleProject) -> dict:
+    rows = db.query(StyleCandidate.status, StyleCandidate.target_id).filter(StyleCandidate.project_id == project.project_id).all()
     tally = Counter(status for status, _ in rows)
     result = {status: tally.get(status, 0) for status in STATUSES}
-    result["targets"] = db.query(StyleTarget.id).filter(StyleTarget.project_id == project_id).count()
+    result["targets"] = db.query(StyleTarget.id).filter(StyleTarget.project_id == project.project_id).count()
     result["converted"] = len({target for status, target in rows if status == "done"})
+    result["refining"] = len(stale_rows(db, project))
     return result
+
+
+# ------------------------------------------------------------------ 成品的后处理
+def post_settings(project: StyleProject) -> compose.Settings:
+    return compose.Settings.read(project.settings)
+
+
+def post_plans(project: StyleProject) -> tuple[compose.Settings, dict[str, tuple]]:
+    """工程现在的后处理设置，和每个参考组的（全部样例，候选上应当记着的处理键）。"""
+    settings = post_settings(project)
+    plans = {}
+    for group in project.groups or []:
+        pairs = compose.example_pairs(group)
+        plans[group["id"]] = (pairs, compose.wanted(settings, pairs))
+    return settings, plans
+
+
+def stale_rows(db: Session, project: StyleProject, limit: Optional[int] = None) -> list[tuple[int, tuple, dict]]:
+    """转好了、但成品不是按现在的设置和样例处理的候选：返回（行号，样例，处理键）。
+
+    按哪组的样例换色：转的时候用的那组（模型照着它画的线）；那组删了就用目标现在的组。
+    上次按同样的设置处理出过错的不算，免得一直重试。"""
+    settings, plans = post_plans(project)
+    fallback = ((), compose.wanted(settings, ()))
+    rows = (
+        db.query(StyleCandidate.id, StyleCandidate.request, StyleTarget.group_id)
+        .join(StyleTarget, StyleTarget.target_id == StyleCandidate.target_id)
+        .filter(StyleCandidate.project_id == project.project_id, StyleCandidate.status == "done", StyleCandidate.file.isnot(None))
+        .order_by(StyleCandidate.id).all()
+    )
+    found = []
+    for row_id, request, group_id in rows:
+        request = request or {}
+        pairs, key = plans.get(request.get("group_id")) or plans.get(group_id) or fallback
+        done = {name: value for name, value in (request.get("post") or {}).items() if name != "error"}
+        if done != key:
+            found.append((row_id, pairs, key))
+            if limit is not None and len(found) >= limit:
+                break
+    return found
+
+
+def stale_candidates(db: Session, limit: int) -> list[tuple[StyleCandidate, StyleTarget, compose.Settings, tuple, dict]]:
+    """所有工程里要按新设置重新处理的候选，最近改过的工程先做。"""
+    projects = (
+        db.query(StyleProject)
+        .filter(StyleProject.project_id.in_(db.query(StyleCandidate.project_id).filter(StyleCandidate.status == "done").distinct()))
+        .order_by(StyleProject.updated_at.desc(), StyleProject.id.desc()).all()
+    )
+    found = []
+    for project in projects:
+        settings = post_settings(project)
+        for row_id, pairs, key in stale_rows(db, project, limit - len(found)):
+            candidate = db.query(StyleCandidate).filter(StyleCandidate.id == row_id).first()
+            target = db.query(StyleTarget).filter(StyleTarget.target_id == candidate.target_id).first() if candidate else None
+            if candidate is not None and target is not None:
+                found.append((candidate, target, settings, pairs, key))
+        if len(found) >= limit:
+            break
+    return found
 
 
 def project_summary(db: Session, project: StyleProject) -> dict:
@@ -100,7 +162,7 @@ def project_summary(db: Session, project: StyleProject) -> dict:
         "base_url": store.project_url(project.user_id, project.project_id),
         "thumbnail": first[0] if first else None,
         "groups": len(project.groups or []),
-        "counts": counts(db, project.project_id),
+        "counts": counts(db, project),
         "updated_at": project.updated_at.isoformat() if project.updated_at else None,
     }
 
@@ -116,10 +178,10 @@ def project_detail(db: Session, project: StyleProject, queue: dict) -> dict:
         "name": project.name,
         "revision": project.revision,
         "base_url": store.project_url(project.user_id, project.project_id),
-        "settings": {"count": 2, "scale": None, **(project.settings or {})},
+        "settings": {"count": 2, "scale": None, **(project.settings or {}), "post": asdict(post_settings(project))},
         "groups": [group_view(project, group) for group in project.groups or []],
         "targets": [target_view(target, by_target.get(target.target_id, []), scales) for target in targets],
-        "counts": counts(db, project.project_id),
+        "counts": counts(db, project),
         "queue": queue,
         "updated_at": project.updated_at.isoformat() if project.updated_at else None,
     }
@@ -139,5 +201,5 @@ def event(db: Session, user_id: int, project_id: str, target_ids: Iterable[str],
     if project is None:
         return None
     targets = [view for view in (target_payload(db, project, target_id) for target_id in dict.fromkeys(target_ids)) if view]
-    return {"project_id": project_id, "name": project.name, "revision": project.revision, "counts": counts(db, project_id),
+    return {"project_id": project_id, "name": project.name, "revision": project.revision, "counts": counts(db, project),
             "queue": queue, "targets": targets}

@@ -22,7 +22,7 @@ from server.auth import get_current_user
 from server.database import get_db
 from server.generation.events import EventPublisher
 from server.models import StyleCandidate, StyleProject, StyleTarget
-from server.style import imaging, prompt, runner, store, views
+from server.style import compose, imaging, prompt, runner, store, views
 from server.style.store import StyleError
 
 
@@ -91,29 +91,16 @@ class ImagingTests(unittest.TestCase):
         self.assertEqual(imaging.fit_scale((400, 300), 1.25), 1.25)
         self.assertEqual(imaging.fit_scale((2000, 500), 1.25), 0.5)
 
-    def test_round_trip_keeps_size_alpha_and_colours(self):
+    def test_round_trip_crops_the_target_region_back(self):
         target = shapes()
         canvas, alpha, placement = imaging.place(target, 1.25)
         self.assertEqual(canvas.size, (imaging.CANVAS, imaging.CANVAS))
-        back = imaging.crop_back(np.array(canvas), placement, target, keep_alpha=True)
-        self.assertEqual(back.size, target.size)
-        original, result = np.array(target), np.array(back)
-        np.testing.assert_array_equal(result[..., 3] > 0, original[..., 3] > 0)
+        back = imaging.crop_region(np.array(canvas), placement, target.size)
+        self.assertEqual((back.size, back.mode), (target.size, 'RGB'))
+        original, result = np.array(target), np.array(back).astype(int)
         solid = original[..., 3] == 255
-        self.assertLess(np.abs(result[solid, :3].astype(int) - original[solid, :3]).mean(), 8)
-        opaque = imaging.crop_back(np.array(canvas), placement, target.convert('RGB').convert('RGBA'), keep_alpha=False)
-        self.assertEqual(opaque.mode, 'RGB')
-
-    def test_ring_outside_the_alpha_keeps_only_dark_lines(self):
-        target = shapes(width=2)
-        canvas, _, placement = imaging.place(target, 1.25)
-        thick = canvas.copy()
-        ImageDraw.Draw(thick).ellipse([placement.offset[0] + 25 - 2, placement.offset[1] + 37 - 2,
-                                       placement.offset[0] + 125 + 2, placement.offset[1] + 162 + 2], outline=(90, 10, 5), width=5)
-        back = np.array(imaging.crop_back(np.array(thick), placement, target, keep_alpha=True))
-        grown = (back[..., 3] > 0) & (np.array(target)[..., 3] == 0)
-        self.assertTrue(grown.any())  # 外面加粗的深色线留下来了
-        self.assertTrue((back[grown, :3].astype(int).sum(axis=1) < 400).all())
+        self.assertLess(np.abs(result[solid] - original[solid, :3]).mean(), 8)
+        self.assertGreater(result[original[..., 3] == 0].mean(), 250)  # 透明处是模型的白底
 
     def test_identical_output_is_clean_and_problems_are_found(self):
         old_ink = imaging.ink_lab(shapes())
@@ -181,6 +168,219 @@ class ImagingTests(unittest.TestCase):
         self.assertEqual(imaging.output_canvas(Image.new('RGBA', (1254, 1254), (0, 0, 0, 0))).shape, (1024, 1024, 3))
         letterboxed = imaging.output_canvas(Image.new('RGB', (1536, 1024), (10, 10, 10)))
         self.assertEqual(tuple(letterboxed[0, 0]), (255, 255, 255))
+
+
+WINE, PINK = (90, 30, 25), (240, 150, 150)
+
+
+def lab(rgb):
+    return compose.to_lab(np.array([[rgb]], np.float32))[0, 0]
+
+
+def drawn(original, ink=WINE):
+    """假装是模型画的：原图铺在白底上，黑线换成 ink。返回 float 的 RGB 和线的位置，测试再往上加毛病。"""
+    rgb = compose.over_white(np.array(original))
+    dark = rgb.sum(axis=2) < 200
+    rgb[dark] = ink
+    return rgb, dark
+
+
+def picture(rgb):
+    return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
+
+
+class ComposeTests(unittest.TestCase):
+    def test_alpha_is_the_original_and_texture_is_flattened(self):
+        original = shapes(size=(220, 170), boxes=((20, 20, 200, 150),))
+        rgb, dark = drawn(original)
+        inside = (np.array(original)[..., 3] == 255) & ~dark
+        stripes = np.zeros(dark.shape, bool)
+        stripes[:, ::5] = True
+        rgb[inside & stripes] -= 22  # 模型在填色里加的排线
+        rgb[inside] += np.random.default_rng(3).normal(0, 6, (int(inside.sum()), 1))  # 和颗粒
+        out, info = compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings(colors='original'))
+        result = np.array(out)
+        np.testing.assert_array_equal(result[..., 3], np.array(original)[..., 3])
+        core = inside & ~compose.dilate(dark, 8)
+        self.assertGreater(core.sum(), 1000)
+        self.assertLess(result[core, :3].astype(float).std(axis=0).max(), 1.0)
+        self.assertLess(np.abs(result[core, :3].astype(float).mean(axis=0) - PINK).max(), 2)
+        middle = dark & ~compose.dilate(~dark, 1)
+        self.assertLess(np.abs(result[middle, :3].astype(float).mean(axis=0) - WINE).max(), 8)  # 线用模型画的
+        self.assertEqual(info['mode'], 'compose')
+
+    def test_specks_and_lines_along_cuts_are_dropped(self):
+        whole = np.array(shapes(size=(200, 160), boxes=((20, 20, 180, 140),), detail=False))
+        whole[:, 100:, 3] = 0  # 右半边切掉：切口上没有描线
+        original = Image.fromarray(whole, 'RGBA')
+        rgb, _ = drawn(original)
+        rgb[30:130, 95:99] = WINE  # 模型沿切口补的线
+        specks = ((60, 50), (90, 70), (75, 40))
+        for y, x in specks:
+            rgb[y:y + 2, x:x + 2] = WINE  # 填色里的散点
+        out, info = compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings())
+        result = np.array(out).astype(float)
+        self.assertLess(np.abs(result[40:120, 95:99, :3] - PINK).max(), 3)
+        for y, x in specks:
+            self.assertLess(np.abs(result[y:y + 2, x:x + 2, :3] - PINK).max(), 3)
+        self.assertGreater(info['dropped'], 0)
+        np.testing.assert_array_equal(result[..., 3], whole[..., 3])
+
+    def test_missing_lines_come_back_and_black_blocks_take_the_new_ink(self):
+        original = shapes(size=(220, 170), boxes=((20, 20, 200, 150),))
+        ImageDraw.Draw(original).ellipse((120, 35, 160, 70), fill=(0, 0, 0, 255))  # 一大块黑（眼睛）
+        rgb, dark = drawn(original)
+        inner = dark.copy()
+        inner[:70] = inner[100:] = False
+        inner[:, :50] = inner[:, 170:] = False  # 中间那道线
+        rgb[inner] = PINK  # 模型漏画了
+        palette = compose.Palette(np.zeros((0, 3), np.float32), np.zeros((0, 3), np.float32), np.zeros(0, np.float32),
+                                  ink=lab(WINE), ink_old=lab((0, 0, 0)))
+        kept, info = compose.compose(original, picture(rgb), palette, compose.Settings(colors='original'))
+        bare, _ = compose.compose(original, picture(rgb), palette, compose.Settings(colors='original', restore=False))
+        middle = inner & ~compose.dilate(~inner, 1)
+        self.assertLess(np.array(kept)[middle, :3].astype(float).sum(axis=1).mean(), 300)
+        self.assertLess(np.abs(np.array(bare)[middle, :3].astype(float) - PINK).max(), 10)
+        self.assertGreater(info['restored'], 0.02)
+        for image in (kept, bare):
+            eye = np.array(image)[48:58, 135:145, :3].astype(float)
+            self.assertLess(np.abs(eye - WINE).max(), 8)  # 新画风里没有纯黑
+
+    def test_palette_follows_the_majority_and_skips_redesigns(self):
+        grey, blue, orange = (173, 168, 185), (133, 140, 190), (250, 200, 120)
+
+        def pair(fill, box):
+            return shapes(boxes=(box,), fill=grey), shapes(boxes=(box,), fill=fill, outline=WINE)
+
+        palette = compose.Palette.learn([pair(blue, (20, 20, 200, 150)), pair(blue, (30, 20, 190, 150)), pair(orange, (80, 50, 150, 110))])
+        self.assertLess(np.linalg.norm(palette.map(lab(grey)[None, None])[0, 0] - lab(blue)), 1.5)
+        green = lab((10, 200, 30))
+        np.testing.assert_allclose(palette.map(green[None, None])[0, 0], green, atol=0.2)
+        self.assertLess(np.linalg.norm(palette.ink - lab(WINE)), 3)
+        self.assertLess(palette.ink_old[0], 10)
+        self.assertEqual(len(palette.changes()), 1)
+        kept = compose.Palette.learn([pair(blue, (20, 20, 200, 150))]).map(lab(grey)[None, None], fills=False)[0, 0]
+        self.assertLess(np.linalg.norm(kept - lab(grey)), 0.5)  # 「保持原图颜色」
+
+    def test_reference_colours_win_and_unknown_colours_follow_the_model(self):
+        # 参考图里有棕色（没变），没有紫色；模型把棕色画成了橙色，把紫色画成了蓝色
+        brown, purple, orange, blue = (169, 77, 34), (150, 90, 170), (250, 130, 40), (90, 110, 220)
+        original = Image.new('RGBA', (200, 120), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(original)
+        draw.rectangle((10, 10, 99, 109), fill=brown + (255,))
+        draw.rectangle((100, 10, 189, 109), fill=purple + (255,))
+        rgb = compose.over_white(np.array(original))
+        rgb[10:110, 10:100] = orange
+        rgb[10:110, 100:190] = blue
+        palette = compose.Palette(lab(brown)[None], lab(brown)[None], np.ones(1, np.float32))
+        result = np.array(compose.compose(original, picture(rgb), palette, compose.Settings())[0]).astype(float)
+        self.assertLess(np.abs(result[30:90, 30:80, :3].mean(axis=(0, 1)) - brown).max(), 3)  # 参考图说棕色不变
+        self.assertLess(np.abs(result[30:90, 120:170, :3].mean(axis=(0, 1)) - blue).max(), 3)  # 参考图里没有的听模型的
+        model = np.array(compose.compose(original, picture(rgb), palette, compose.Settings(colors='model'))[0]).astype(float)
+        self.assertLess(np.abs(model[30:90, 30:80, :3].mean(axis=(0, 1)) - orange).max(), 3)
+        self.assertEqual(palette.trust(np.stack([lab(brown), lab(purple)])[None]).round(2).tolist(), [[1.0, 0.0]])
+
+    def test_white_stays_white_when_following_the_references(self):
+        # 泡泡：原图里面是纯白；模型画了边上发粉的渐变
+        original = Image.new('RGBA', (120, 120), (0, 0, 0, 0))
+        ImageDraw.Draw(original).rectangle((10, 10, 109, 109), fill=(255, 255, 255, 255))
+        rgb = compose.over_white(np.array(original))
+        yy, xx = np.mgrid[0:120, 0:120]
+        edge = np.clip(np.hypot(yy - 60, xx - 60) / 50.0, 0, 1)[..., None]
+        rgb[10:110, 10:110] = (255 - 40 * edge * np.array((0.2, 1.0, 0.8)))[10:110, 10:110]
+        result = np.array(compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings())[0]).astype(float)
+        self.assertGreater(result[30:90, 30:90, :3].min(), 252)
+
+    def test_model_colours_are_flat_per_colour_and_texture_brings_them_back(self):
+        original = shapes(size=(220, 170), boxes=((20, 20, 200, 150),))
+        ImageDraw.Draw(original).ellipse((120, 40, 170, 80), fill=(250, 240, 200, 255))  # 第二种颜色：奶白
+        rgb, dark = drawn(original)
+        source = np.array(original)
+        pink = (np.abs(source[..., :3].astype(int) - PINK).max(axis=2) == 0) & (source[..., 3] == 255)
+        cream = (np.abs(source[..., :3].astype(int) - (250, 240, 200)).max(axis=2) == 0)
+        orange, yellow = np.array((250, 130, 40), float), np.array((255, 250, 150), float)
+        rgb[pink] = orange + np.random.default_rng(5).normal(0, 6, (int(pink.sum()), 1))  # 模型换了颜色，还带颗粒
+        rgb[cream] = yellow
+        rgb[60:63, 40:110] = WINE  # 填色里一道模型的排线，离原图的线远
+        out, _ = compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings(colors='model'))
+        result = np.array(out).astype(float)
+        core = pink & ~compose.dilate(dark, 8) & ~compose.dilate(rgb.sum(axis=2) < 300, 3)
+        self.assertLess(np.abs(result[core, :3].mean(axis=0) - orange).max(), 4)  # 用模型的颜色
+        self.assertLess(result[core, :3].std(axis=0).max(), 1.0)  # 整块平涂
+        inner = cream & ~compose.dilate(~cream, 3)
+        self.assertLess(np.abs(result[inner, :3].mean(axis=0) - yellow).max(), 4)
+        self.assertLess(np.abs(result[60:63, 50:100, :3] - orange).max(), 25)  # 排线不是颜色
+        textured, _ = compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings(colors='model', texture=1.0))
+        textured = np.array(textured).astype(float)
+        self.assertLess(np.abs(textured[core, :3] - rgb[core]).mean(), 2)  # 纹理拉满就是模型画的填色原样
+        self.assertGreater(textured[60:63, 50:100, :3].sum(axis=2).min(), 300)  # 被去掉的线不会跟着纹理回来
+        np.testing.assert_array_equal(textured[..., 3], source[..., 3])
+
+    def test_nearly_equal_original_colours_take_one_model_colour(self):
+        # 原图左右两半差 1 个色值，看着是一种红；模型只在右半边画了高光
+        original = Image.new('RGBA', (200, 120), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(original)
+        draw.rectangle((10, 10, 99, 109), fill=(246, 92, 89, 255))
+        draw.rectangle((100, 10, 189, 109), fill=(246, 93, 90, 255))
+        rgb = compose.over_white(np.array(original))
+        rgb[10:110, 10:100] = (250, 120, 60)
+        rgb[10:110, 100:190] = (252, 150, 110)
+        result = np.array(compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings(colors='model'))[0]).astype(float)
+        left, right = result[30:90, 30:90, :3].mean(axis=(0, 1)), result[30:90, 120:180, :3].mean(axis=(0, 1))
+        self.assertLess(np.abs(left - right).max(), 1.5)  # 不会多出一条原图没有的分界
+
+    def test_model_colours_fall_back_where_the_model_only_drew_lines(self):
+        # 特效：原图是浅色描边、没有黑线；模型把描边画成了深色线，填色换得更黄
+        light, fill_old, fill_new = (230, 170, 80), (250, 240, 120), (255, 225, 40)
+        original = Image.new('RGBA', (160, 160), (0, 0, 0, 0))
+        ImageDraw.Draw(original).ellipse((20, 20, 140, 140), fill=fill_old + (255,), outline=light + (255,), width=6)
+        source = np.array(original)
+        rgb = compose.over_white(source)
+        band = (np.abs(source[..., :3].astype(int) - light).max(axis=2) == 0) & (source[..., 3] == 255)
+        body = (np.abs(source[..., :3].astype(int) - fill_old).max(axis=2) == 0)
+        rgb[band] = WINE
+        rgb[body] = fill_new
+        result = np.array(compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings(colors='model'))[0]).astype(float)
+        middle = band & ~compose.dilate(~band, 1)
+        self.assertLess(np.abs(result[middle, :3].mean(axis=0) - light).max(), 6)  # 描边保持原样，没有变成深线
+        inner = body & ~compose.dilate(~body, 4)
+        self.assertLess(np.abs(result[inner, :3].mean(axis=0) - fill_new).max(), 4)
+
+    def test_half_transparent_parts_take_the_colour_under_the_white(self):
+        shade = (120, 80, 40)
+        original = Image.new('RGBA', (120, 120), (0, 0, 0, 0))
+        ImageDraw.Draw(original).rectangle((20, 20, 100, 100), fill=shade + (191,))  # 影子：75% 不透明
+        rgb = compose.over_white(np.array(original))  # 模型看到的是叠在白底上的样子，原样画回来
+        result = np.array(compose.compose(original, picture(rgb), compose.Palette.empty(), compose.Settings(colors='model'))[0]).astype(float)
+        self.assertLess(np.abs(result[40:80, 40:80, :3].mean(axis=(0, 1)) - shade).max(), 4)
+        self.assertEqual(int(result[60, 60, 3]), 191)
+
+    def test_settings_are_read_safely_and_keys_follow_the_examples(self):
+        self.assertEqual(compose.Settings.read({}), compose.Settings())
+        self.assertEqual(compose.Settings().colors, 'examples')  # 2026-12-17 用户定的：颜色尽量照参考图的变化
+        self.assertEqual(compose.Settings.read({'post': {'colors': 'model'}}).colors, 'model')
+        odd = compose.Settings.read({'post': {'mode': 'bad', 'colors': 'original', 'texture': 'x', 'restore': False}})
+        self.assertEqual((odd.mode, odd.colors, odd.texture, odd.restore), ('compose', 'original', 0.0, False))
+        self.assertEqual(compose.Settings.read({'post': {'texture': 7}}).texture, 1.0)
+        one, two = (('refs/a_old.png', 'refs/a_new.png'),), (('refs/b_old.png', 'refs/b_new.png'),)
+        self.assertNotEqual(compose.wanted(compose.Settings(), one), compose.wanted(compose.Settings(), two))
+        self.assertNotIn('palette', compose.wanted(compose.Settings(mode='raw'), one))
+
+    def test_raw_mode_keeps_the_model_picture(self):
+        original = shapes()
+        out, info = compose.compose(original, Image.new('RGB', original.size, (10, 200, 30)), compose.Palette.empty(), compose.Settings(mode='raw'))
+        result = np.array(out)
+        np.testing.assert_array_equal(result[..., 3], np.array(original)[..., 3])
+        self.assertEqual(tuple(result[80, 60, :3]), (10, 200, 30))
+        self.assertEqual(info, {'mode': 'raw'})
+
+    def test_problems_keep_only_what_still_needs_a_look(self):
+        metrics = {'line_shift': 3.0, 'shift': [0, 0], 'iou': 0.9, 'kept': 0.5, 'cut_ink': 0.9, 'extra_area': 999, 'area': 100}
+        codes = [flag['code'] for flag in compose.problems(metrics, {'restored': 0.3}, 0.5, compose.Settings())]
+        self.assertEqual(codes, ['shifted', 'large', 'lost'])
+        self.assertEqual([flag['code'] for flag in compose.problems(metrics, {'restored': 0.05}, 1.25, compose.Settings())], ['shifted'])
+        raw = [flag['code'] for flag in compose.problems(metrics, {}, 1.25, compose.Settings(mode='raw'))]
+        self.assertEqual(raw, ['shifted', 'lost', 'cut', 'extra'])
 
 
 class PromptAndStoreTests(unittest.TestCase):
@@ -289,6 +489,17 @@ class StyleCase(unittest.TestCase):
     def folder(self, project_id, user=1):
         return self.storage.upload_dir / 'style' / str(user) / project_id
 
+    def finished(self, pid, target_id, flags=(), metrics=None):
+        """直接放一个转好的候选进去（不经过排队）。"""
+        folder = self.folder(pid)
+        file = store.save(folder, 'cands', 'stc_' + 'a' * 24, png(shapes(outline=(140, 20, 10))))
+        candidate_id = store.new_id('stc')
+        with self.sessions() as db:
+            db.add(StyleCandidate(candidate_id=candidate_id, target_id=target_id, project_id=pid, user_id=1, status='done', file=file,
+                                  thumbnail=file, metrics=metrics or {'line_shift': 0.5, 'shift': [0, 0]}, flags=list(flags)))
+            db.commit()
+        return candidate_id
+
 
 class StyleApiTests(StyleCase):
     def test_projects_belong_to_their_owner(self):
@@ -391,17 +602,6 @@ class StyleApiTests(StyleCase):
         detail = self.call('POST', f'/projects/{pid}/run', expect=422, json={})
         self.assertIn('a.png', detail['detail'])
 
-    def finished(self, pid, target_id, flags=(), metrics=None):
-        """直接放一个转好的候选进去（不经过排队）。"""
-        folder = self.folder(pid)
-        file = store.save(folder, 'cands', 'stc_' + 'a' * 24, png(shapes(outline=(140, 20, 10))))
-        candidate_id = store.new_id('stc')
-        with self.sessions() as db:
-            db.add(StyleCandidate(candidate_id=candidate_id, target_id=target_id, project_id=pid, user_id=1, status='done', file=file,
-                                  thumbnail=file, metrics=metrics or {'line_shift': 0.5, 'shift': [0, 0]}, flags=list(flags)))
-            db.commit()
-        return candidate_id
-
     def test_picks_manual_fixes_and_examples_from_targets(self):
         pid = self.project()['project_id']
         group = self.group(pid)['groups'][0]
@@ -454,6 +654,25 @@ class StyleApiTests(StyleCase):
             detail = self.call('POST', f"/projects/{pid}/groups/{group['id']}/describe")
         self.assertEqual(detail['groups'][0]['notes'], '描线改成深酒红色的蜡笔线。')
         self.assertEqual(describe.call_count, 1)
+
+    def test_post_settings_and_the_learned_palette(self):
+        pid = self.project()['project_id']
+        self.assertEqual(self.call('GET', f'/projects/{pid}')['settings']['post'], {'mode': 'compose', 'colors': 'examples', 'texture': 0.0, 'restore': True})
+        changed = self.call('PATCH', f'/projects/{pid}', json={'settings': {'post': {'colors': 'original', 'texture': 0.4}}})
+        self.assertEqual(changed['settings']['post'], {'mode': 'compose', 'colors': 'original', 'texture': 0.4, 'restore': True})
+        kept = self.call('PATCH', f'/projects/{pid}', json={'settings': {'post': {'restore': False}, 'count': 3}})['settings']
+        self.assertEqual((kept['post']['colors'], kept['post']['restore'], kept['count']), ('original', False, 3))
+        self.call('PATCH', f'/projects/{pid}', expect=422, json={'settings': {'post': {'texture': 2}}})
+        self.call('PATCH', f'/projects/{pid}', expect=422, json={'settings': {'post': {'mode': 'other'}}})
+        self.assertEqual(self.call('PATCH', f'/projects/{pid}', json={'settings': {'post': None}})['settings']['post']['colors'], 'examples')
+        group = self.group(pid, old=shapes(fill=(173, 168, 185)), new=shapes(fill=(133, 140, 190), outline=WINE))['groups'][0]
+        palette = self.call('GET', f"/projects/{pid}/groups/{group['id']}/palette")
+        self.assertEqual(len(palette['changes']), 1)
+        self.assertEqual(palette['changes'][0]['old'], '#ada8b9')
+        self.assertLess(np.linalg.norm(lab(tuple(int(palette['changes'][0]['new'][i:i + 2], 16) for i in (1, 3, 5))) - lab((133, 140, 190))), 1.5)
+        self.assertIsNotNone(palette['ink'])
+        self.user = 2
+        self.call('GET', f"/projects/{pid}/groups/{group['id']}/palette", expect=404)
 
     def test_settings_and_names_update(self):
         pid = self.project()['project_id']
@@ -532,6 +751,62 @@ class StyleRunnerTests(StyleCase):
             self.assertEqual(result.size, (target['width'], target['height']))
         self.assertTrue(all(user == 1 for user, _ in self.published))
         self.assertEqual(self.published[-1][1]['counts']['done'], 4)
+
+    def test_results_keep_the_model_picture_and_follow_new_settings(self):
+        pid = self.seeded(count=1, names=('a.png',))
+        work = self.make_runner(parallel=1)
+        self.go(work, rounds=1)
+        detail = self.call('GET', f'/projects/{pid}')
+        target, first = detail['targets'][0], detail['targets'][0]['candidates'][0]
+        folder = self.folder(pid)
+        raw = first['request']['raw']
+        self.assertTrue((folder / raw).is_file())
+        self.assertEqual((first['request']['post']['mode'], first['request']['post_info']['mode']), ('compose', 'compose'))
+        self.assertEqual(detail['counts']['refining'], 0)
+        with Image.open(folder / first['file']) as result, Image.open(folder / target['file']) as source:
+            np.testing.assert_array_equal(np.array(result.convert('RGBA'))[..., 3], np.array(source.convert('RGBA'))[..., 3])
+        self.assertEqual(asyncio.run(work.refine()), 0)  # 都是最新的
+        changed = self.call('PATCH', f'/projects/{pid}', json={'settings': {'post': {'mode': 'raw'}}})
+        self.assertEqual(changed['counts']['refining'], 1)
+        calls = len(self.calls)
+        asyncio.run(work.refine_all())
+        self.assertEqual(len(self.calls), calls)  # 不再调模型
+        after = self.call('GET', f'/projects/{pid}')
+        again = after['targets'][0]['candidates'][0]
+        self.assertEqual((after['counts']['refining'], again['request']['post']['mode'], again['request']['raw']), (0, 'raw', raw))
+        self.assertNotEqual(again['file'], first['file'])
+        self.assertTrue((folder / again['file']).is_file())
+        self.assertFalse((folder / first['file']).exists())  # 换下来的成品删了
+        self.assertEqual(self.published[-1][1]['counts']['refining'], 0)
+        self.call('DELETE', f'/projects/{pid}/targets', json={'target_ids': [target['target_id']]})
+        self.assertFalse((folder / raw).exists())
+
+    def test_older_results_are_reprocessed_and_errors_are_not_retried(self):
+        pid = self.project()['project_id']
+        self.group(pid)
+        tid = self.targets(pid, ['a.png'])['targets'][0]['target_id']
+        self.finished(pid, tid)
+        with self.sessions() as db:
+            old_file = db.query(StyleCandidate).one().file
+        self.assertEqual(self.call('GET', f'/projects/{pid}')['counts']['refining'], 1)
+        work = self.make_runner()
+        with patch.object(runner, 'rework', side_effect=RuntimeError('坏了')):
+            self.assertEqual(asyncio.run(work.refine()), 1)
+        self.assertEqual(asyncio.run(work.refine()), 0)  # 同样的设置出过错，不再试
+        with self.sessions() as db:
+            candidate = db.query(StyleCandidate).one()
+            self.assertEqual((candidate.request['post']['error'], candidate.file), ('坏了', old_file))
+        self.assertEqual(self.call('GET', f'/projects/{pid}')['counts']['refining'], 0)
+        self.call('PATCH', f'/projects/{pid}', json={'settings': {'post': {'texture': 0.5}}})
+        asyncio.run(work.refine_all())
+        with self.sessions() as db:
+            candidate = db.query(StyleCandidate).one()
+            request, file = candidate.request, candidate.file
+        self.assertEqual(request['raw'], old_file)  # 以前的成品留着当模型原图
+        self.assertEqual(request['post']['texture'], 0.5)
+        self.assertNotIn('error', request['post'])
+        self.assertTrue((self.folder(pid) / old_file).is_file())
+        self.assertTrue((self.folder(pid) / file).is_file())
 
     def test_restart_puts_running_work_back(self):
         self.seeded(count=1)

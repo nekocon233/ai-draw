@@ -9,7 +9,7 @@ import asyncio
 import copy
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import numpy as np
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
@@ -23,7 +23,7 @@ from server.ai_draw_service import AIDrawService, get_ai_draw_service
 from server.auth import get_current_user
 from server.database import get_db
 from server.models import StyleCandidate, StyleProject, StyleTarget, User
-from server.style import imaging, runner, store, views
+from server.style import compose, imaging, runner, store, views
 from server.style import prompt as prompts
 from server.style.store import StyleError
 
@@ -39,9 +39,18 @@ class ProjectCreate(BaseModel):
     name: str = Field(default="", max_length=80)
 
 
+class PostPatch(BaseModel):
+    """成品怎么处理（server/style/compose.py）。改了以后，已经转好的会按新设置重新处理，不再调模型。"""
+    mode: Optional[Literal["compose", "raw"]] = None
+    colors: Optional[Literal["examples", "model", "original"]] = None
+    texture: Optional[float] = Field(default=None, ge=0, le=1)
+    restore: Optional[bool] = None
+
+
 class SettingsPatch(BaseModel):
     count: Optional[int] = Field(default=None, ge=1, le=4)
     scale: Optional[float] = Field(default=None, ge=0.25, le=4)  # 传 null 表示改回自动
+    post: Optional[PostPatch] = None  # 传 null 表示恢复默认
 
 
 class ProjectPatch(BaseModel):
@@ -117,6 +126,13 @@ def _publish(service: AIDrawService, db: Session, project: StyleProject, target_
     payload = views.event(db, project.user_id, project.project_id, target_ids, _queue())
     if payload:
         service.events.user(project.user_id, "style_job", payload)
+
+
+def _refresh() -> None:
+    """后处理设置或样例变了：已经转好的按新的重新处理（在排队的后台循环里做，不调模型）。"""
+    current = runner.current()
+    if current:
+        current.refresh()
 
 
 def _unique_name(db: Session, user_id: int, wanted: str) -> str:
@@ -279,10 +295,17 @@ async def update_project(project_id: str, body: ProjectPatch, current_user: User
     if body.settings is not None:
         settings = dict(project.settings or {})
         for key in body.settings.model_fields_set:
-            settings[key] = getattr(body.settings, key)
+            if key != "post":
+                settings[key] = getattr(body.settings, key)
+            elif body.settings.post is None:
+                settings.pop("post", None)
+            else:
+                settings["post"] = {**(settings.get("post") or {}), **body.settings.post.model_dump(exclude_none=True)}
         project.settings = settings
     _touch(project)
     db.commit()
+    if body.settings is not None and "post" in body.settings.model_fields_set:
+        _refresh()
     _publish(service, db, project)
     return _detail(db, project)
 
@@ -347,6 +370,7 @@ async def _upload_examples(project_id, group_id, old, new, name, current_user, d
     except StyleError as error:
         db.rollback()
         _refuse(error)
+    _refresh()
     _publish(service, db, project)
     return _detail(db, project)
 
@@ -385,6 +409,8 @@ async def update_group(project_id: str, group_id: str, body: GroupPatch, current
     _touch(project)
     db.commit()
     store.remove(folder, stale)
+    if realigned:
+        _refresh()
     _publish(service, db, project)
     return _detail(db, project)
 
@@ -403,6 +429,7 @@ async def delete_group(project_id: str, group_id: str, current_user: User = Depe
     _touch(project)
     db.commit()
     store.remove(_folder(project), [path for example in group["examples"] for path in _example_files(example)])
+    _refresh()
     _publish(service, db, project)
     return _detail(db, project)
 
@@ -421,8 +448,19 @@ async def delete_example(project_id: str, group_id: str, example_id: str, curren
     _touch(project)
     db.commit()
     store.remove(_folder(project), _example_files(example))
+    _refresh()
     _publish(service, db, project)
     return _detail(db, project)
+
+
+@router.get("/projects/{project_id}/groups/{group_id}/palette")
+def group_palette(project_id: str, group_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """这一组样例里学到的换色和描线色，给设置面板看。读图在线程池里做，结果有缓存。"""
+    project = _owned(db, current_user.id, project_id)
+    group = _find_group(project.groups or [], group_id)
+    palette = compose.palette_for(_folder(project), compose.example_pairs(group))
+    ink = lambda lab: compose.hex_color(compose.to_rgb(np.asarray(lab, np.float32)[None, None])[0, 0]) if lab is not None else None
+    return {"group_id": group_id, "changes": palette.changes(), "ink": ink(palette.ink), "ink_old": ink(palette.ink_old)}
 
 
 @router.post("/projects/{project_id}/groups/{group_id}/describe")
@@ -533,7 +571,7 @@ async def delete_targets(project_id: str, body: TargetIds = Body(...), current_u
     ids = [target.target_id for target in targets]
     candidates = db.query(StyleCandidate).filter(StyleCandidate.target_id.in_(ids)).all() if ids else []
     files = [path for target in targets for path in (target.source_file, target.thumbnail, target.lines_file, target.manual_file)]
-    files += [path for candidate in candidates for path in (candidate.file, candidate.thumbnail)]
+    files += [path for candidate in candidates for path in (candidate.file, candidate.thumbnail, (candidate.request or {}).get("raw"))]
     if ids:
         db.query(StyleCandidate).filter(StyleCandidate.target_id.in_(ids)).delete(synchronize_session=False)
         db.query(StyleTarget).filter(StyleTarget.target_id.in_(ids)).delete(synchronize_session=False)
@@ -600,6 +638,7 @@ async def target_to_example(project_id: str, target_id: str, body: ExampleReques
     except StyleError as error:
         db.rollback()
         _refuse(error)
+    _refresh()
     _publish(service, db, project)
     return _detail(db, project)
 

@@ -1,5 +1,5 @@
 import client from '../../api/client';
-import type { ProjectDetail, ProjectSummary, Queue, UploadResult } from './types';
+import type { Palette, PostSettings, ProjectDetail, ProjectSummary, Queue, UploadResult } from './types';
 
 const multipart = { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 900_000 };
 const project = (id: string) => `/style/projects/${encodeURIComponent(id)}`;
@@ -24,7 +24,8 @@ export const styleApi = {
   list: (): Promise<{ projects: ProjectSummary[]; queue: Queue }> => client.get('/style/projects'),
   create: (name: string): Promise<ProjectDetail> => client.post('/style/projects', { name }),
   get: (id: string): Promise<ProjectDetail> => client.get(project(id)),
-  update: (id: string, body: { name?: string; settings?: { count?: number; scale?: number | null } }): Promise<ProjectDetail> => client.patch(project(id), body),
+  update: (id: string, body: { name?: string; settings?: { count?: number; scale?: number | null; post?: Partial<PostSettings> | null } }): Promise<ProjectDetail> =>
+    client.patch(project(id), body),
   remove: (id: string): Promise<{ ok: boolean }> => client.delete(project(id)),
 
   addGroup: (id: string, old: File, fresh: File, name?: string): Promise<ProjectDetail> => client.post(`${project(id)}/groups`, pair(old, fresh, name), multipart),
@@ -34,6 +35,7 @@ export const styleApi = {
   removeGroup: (id: string, group: string): Promise<ProjectDetail> => client.delete(`${project(id)}/groups/${group}`),
   removeExample: (id: string, group: string, example: string): Promise<ProjectDetail> => client.delete(`${project(id)}/groups/${group}/examples/${example}`),
   describe: (id: string, group: string): Promise<ProjectDetail> => client.post(`${project(id)}/groups/${group}/describe`, undefined, { timeout: 180_000 }),
+  palette: (id: string, group: string): Promise<Palette> => client.get(`${project(id)}/groups/${group}/palette`, { timeout: 120_000 }),
 
   /** files 和 paths 一一对应：paths 是上传时的相对路径，导出时原样使用。 */
   addTargets: (id: string, files: File[], paths: string[], group?: string | null): Promise<UploadResult> => {

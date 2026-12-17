@@ -3,12 +3,13 @@ import { App, Button, Dropdown, Segmented, Select, Spin, Tooltip } from 'antd';
 import { CloseOutlined, DownloadOutlined, EllipsisOutlined, LeftOutlined, ReloadOutlined, RightOutlined, UploadOutlined } from '@ant-design/icons';
 import { saveBlob } from '../live2d/download';
 import { styleApi } from './api';
-import { choiceOf, metricsText, visibleTargets } from './logic';
+import { choiceOf, metricsText, rawOf, visibleTargets } from './logic';
 import { useStyle, type Backdrop, type Compare, type Zoom } from './store';
 import type { Candidate, Target } from './types';
 
 const COMPARES: { value: Compare; label: string }[] = [
   { value: 'slider', label: '滑块' }, { value: 'side', label: '并排' }, { value: 'lines', label: '叠旧线' }, { value: 'result', label: '只看结果' },
+  { value: 'raw', label: '模型原图' },
 ];
 const BACKDROPS: { value: Backdrop; label: string }[] = [{ value: 'checker', label: '棋盘格' }, { value: 'white', label: '白' }, { value: 'dark', label: '黑' }];
 const ZOOMS: { value: string; label: string }[] = [{ value: 'fit', label: '适应' }, { value: '1', label: '1×' }, { value: '2', label: '2×' }];
@@ -47,7 +48,7 @@ function CandidateCard({ candidate, index, base, chosen, viewing, onView }: {
           <span className="stx-candidate-image stx-backdrop-checker"><img src={base + (candidate.thumbnail ?? candidate.file)} alt="" loading="lazy" /></span>
           <span className="stx-candidate-meta">
             <strong>{index}{chosen === 'picked' ? ' · 已选' : chosen === 'auto' ? ' · 自动挑的' : ''}</strong>
-            {candidate.metrics?.ink && <i className="stx-swatch" style={{ background: candidate.metrics.ink }} title={`线色 ${candidate.metrics.ink}`} />}
+            {candidate.metrics?.ink && <i className="stx-swatch" style={{ background: candidate.metrics.ink }} title={`模型画的线色 ${candidate.metrics.ink}`} />}
           </span>
           <small>{metricsText(candidate)}</small>
           {candidate.flags.map(flag => <small key={flag.code} className={flag.code === 'large' ? 'stx-flag is-soft' : 'stx-flag'}>{flag.text}</small>)}
@@ -79,6 +80,8 @@ function Review({ target }: { target: Target }) {
   const done = target.candidates.filter(item => item.status === 'done');
   const shownCandidate = viewing && viewing !== 'manual' ? done.find(item => item.candidate_id === viewing) ?? null : null;
   const result = viewing === 'manual' ? target.manual : shownCandidate ? shownCandidate.file : choice.file;
+  // 模型画的原图（没有再处理），和成品对照着看
+  const raw = viewing === 'manual' ? null : rawOf(shownCandidate ?? (choice.kind === 'manual' ? null : choice.candidate));
   const pending = target.candidates.filter(busy).length;
   const group = project.groups.find(item => item.id === target.group_id);
 
@@ -118,7 +121,9 @@ function Review({ target }: { target: Target }) {
       if (typing(event.target) || event.metaKey || event.ctrlKey || event.altKey || inPopup()) return;
       const { pick: choose, again: more, done: ready, target: now } = keys.current;
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        event.preventDefault();  // 焦点在单选框上时，别让方向键顺带换了对比方式
+        // 焦点在对比方式那几排上时，Segmented 自己也会用方向键换选项：在捕获阶段先拦下
+        event.preventDefault();
+        event.stopPropagation();
         step(event.key === 'ArrowLeft' ? -1 : 1, now.target_id);
       } else if (/^[1-9]$/.test(event.key) && ready[Number(event.key) - 1]) {
         void choose(ready[Number(event.key) - 1].candidate_id);
@@ -128,8 +133,8 @@ function Review({ target }: { target: Target }) {
         useStyle.getState().setCurrent(null);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, []);
 
   const original = <Picture src={base + target.file} target={target} zoom={zoom} />;
@@ -163,6 +168,12 @@ function Review({ target }: { target: Target }) {
         )}
         {output && compare === 'lines' && <div className="stx-stack">{output}{target.lines && <Picture src={base + target.lines} target={target} zoom={zoom} className="stx-lines" />}</div>}
         {output && compare === 'result' && <div className="stx-stack">{output}</div>}
+        {output && compare === 'raw' && (
+          <div className="stx-side">
+            <figure>{raw ? <Picture src={base + raw} target={target} zoom={zoom} /> : original}<figcaption>{raw ? '模型画的' : '原图（这张没有模型原图）'}</figcaption></figure>
+            <figure>{output}<figcaption>成品</figcaption></figure>
+          </div>
+        )}
       </div>
       <div className="stx-review-body">
         <ul className="stx-candidates" aria-label="候选">

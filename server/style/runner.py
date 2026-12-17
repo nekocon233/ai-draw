@@ -10,6 +10,9 @@
   - 429：整个队列停 5 分钟；密钥不对：停 10 分钟。这两种都不算这张的失败。
   - 其他 4xx（比如内容被拒）：这张直接标失败，写明原因。
 - 进度推送：私有事件 style_job，在主循环里发出。
+- 成品：模型的结果先切回原尺寸存成「模型原图」，再按原图重合成（server/style/compose.py）。
+  工程的后处理设置或样例变了，另一个循环把已经转好的按新设置重新处理一遍，不再调模型；
+  2026-12-17 以前转的没有单独的模型原图，就把当时的成品当模型原图用。
 """
 from __future__ import annotations
 
@@ -29,7 +32,7 @@ from PIL import Image
 from sqlalchemy import func, or_
 
 from server.models import StyleCandidate, StyleProject, StyleTarget
-from server.style import imaging, store, views
+from server.style import compose, imaging, store, views
 from server.style import prompt as prompts
 
 logger = logging.getLogger(__name__)
@@ -44,6 +47,8 @@ AUTH_PAUSE = 600
 CALL_TIMEOUT = 300
 DEFAULT_SECONDS = 45.0
 TICK = 5.0
+REFINE_TICK = 30.0
+REFINE_BATCH = 8
 
 
 class CallFailed(Exception):
@@ -65,6 +70,27 @@ class Job:
     examples: list[dict]
     notes: str
     scale: float
+    pairs: tuple = ()  # 组里全部样例，学换色用
+    post: compose.Settings = compose.Settings()
+
+
+@dataclass
+class Rework:
+    """按现在的设置重新处理一张已经转好的候选。"""
+    candidate_id: str
+    user_id: int
+    project_id: str
+    target_id: str
+    folder: Path
+    source: str
+    raw: str
+    file: str
+    thumbnail: Optional[str]
+    metrics: dict
+    scale: Optional[float]
+    pairs: tuple
+    settings: compose.Settings
+    key: dict
 
 
 @dataclass
@@ -151,7 +177,7 @@ def prepare(job: Job) -> Prepared:
 
 
 def finish(job: Job, prepared: Prepared, output: str) -> dict:
-    """切回原尺寸、算指标、存文件。在线程里跑。"""
+    """切回原尺寸存成模型原图，按原图重合成，算指标、存文件。在线程里跑。"""
     encoded = output.split(",", 1)[1] if output.startswith("data:") else output
     try:
         with Image.open(io.BytesIO(base64.b64decode(encoded))) as opened:
@@ -160,11 +186,23 @@ def finish(job: Job, prepared: Prepared, output: str) -> dict:
         raise CallFailed("server", "GPT Image 返回的图片打不开") from error
     canvas, metrics = imaging.settle(prepared.canvas, imaging.output_canvas(result), prepared.alpha if job.keep_alpha else None,
                                      prepared.placement.scale, prepared.inks)
-    flags = imaging.problems(metrics, prepared.placement.scale)
-    image = imaging.crop_back(canvas, prepared.placement, prepared.target, job.keep_alpha)
+    raw = imaging.crop_region(canvas, prepared.placement, prepared.target.size)
+    raw_file = store.save(job.folder, "cands", f"{job.candidate_id}_raw", imaging.png_bytes(raw))
+    image, info = compose.compose(prepared.target, raw, compose.palette_for(job.folder, job.pairs), job.post)
     file = store.save(job.folder, "cands", job.candidate_id, imaging.png_bytes(image))
     thumb = store.save(job.folder, "cands", f"{job.candidate_id}_t", imaging.png_bytes(imaging.thumbnail(image)))
-    return {"file": file, "thumbnail": thumb, "metrics": metrics, "flags": flags, "request": prepared.request}
+    request = {**prepared.request, "raw": raw_file, "post": compose.wanted(job.post, job.pairs), "post_info": info}
+    return {"file": file, "thumbnail": thumb, "raw": raw_file, "metrics": metrics,
+            "flags": compose.problems(metrics, info, prepared.placement.scale, job.post), "request": request}
+
+
+def rework(job: Rework) -> dict:
+    """按现在的设置重新处理一张已经转好的候选（不调模型）。在线程里跑。"""
+    image, info = compose.compose(_open(job.folder, job.source), _open(job.folder, job.raw),
+                                  compose.palette_for(job.folder, job.pairs), job.settings)
+    file = store.save(job.folder, "cands", job.candidate_id, imaging.png_bytes(image))
+    thumb = store.save(job.folder, "cands", f"{job.candidate_id}_t", imaging.png_bytes(imaging.thumbnail(image)))
+    return {"file": file, "thumbnail": thumb, "info": info, "flags": compose.problems(job.metrics, info, job.scale, job.settings)}
 
 
 class Runner:
@@ -183,7 +221,9 @@ class Runner:
         self._served: dict[int, int] = {}  # 用户上次轮到是第几次取活，轮流用
         self._turn = 0
         self._wake: Optional[asyncio.Event] = None
+        self._refresh: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task] = None
+        self._refiner: Optional[asyncio.Task] = None
 
     # -------------------------------------------------------------- 外面用的
     def info(self) -> dict:
@@ -203,21 +243,29 @@ class Runner:
 
     async def start(self) -> None:
         self._wake = asyncio.Event()
+        self._refresh = asyncio.Event()
         released = self.recover()
         if released:
             logger.info("[style] 后端重启，%s 张放回队列", released)
         self._task = asyncio.create_task(self._loop(), name="style-runner")
+        self._refiner = asyncio.create_task(self._refine_loop(), name="style-refiner")
 
     async def stop(self) -> None:
-        tasks = [task for task in (self._task, *(task for _, task in self._active.values())) if task]
+        tasks = [task for task in (self._task, self._refiner, *(task for _, task in self._active.values())) if task]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        self._task = None
+        self._task = self._refiner = None
 
     def wake(self) -> None:
-        if self._wake is not None:
-            self._wake.set()
+        for event in (self._wake, self._refresh):
+            if event is not None:
+                event.set()
+
+    def refresh(self) -> None:
+        """后处理设置或样例改了：让重新处理的循环马上看一遍。"""
+        if self._refresh is not None:
+            self._refresh.set()
 
     def recover(self) -> int:
         with self.sessions() as db:
@@ -300,7 +348,8 @@ class Runner:
                         target_id=candidate.target_id, folder=store.project_dir(candidate.user_id, candidate.project_id),
                         source=target.source_file, keep_alpha=bool(target.has_alpha), group_id=group["id"],
                         examples=[dict(example) for example in examples], notes=group.get("notes") or "",
-                        scale=views.group_scale(project, group),
+                        scale=views.group_scale(project, group), pairs=compose.example_pairs(group),
+                        post=compose.Settings.read(project.settings),
                     )
             if problem:
                 candidate.status, candidate.error, candidate.finished_at = "failed", problem, now
@@ -397,11 +446,88 @@ class Runner:
                 db.commit()
             gone = db.query(StyleProject.id).filter(StyleProject.project_id == job.project_id).first() is None
         if not kept:  # 转的时候被停下、删掉了
-            store.remove(job.folder, [result["file"], result["thumbnail"]])
+            store.remove(job.folder, [result["file"], result["thumbnail"], result.get("raw")])
             if gone:
                 store.delete_project_files(job.user_id, job.project_id)
             return
         self.announce(job.user_id, job.project_id, [job.target_id])
+
+    # -------------------------------------------------------------- 按新设置重新处理
+    async def _refine_loop(self) -> None:
+        while True:
+            try:
+                worked = await self.refine()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # 一次出错不能让它停掉
+                logger.exception("[style] 重新处理时出错")
+                worked = 0
+            if worked:
+                await asyncio.sleep(0)
+                continue
+            try:
+                await asyncio.wait_for(self._refresh.wait(), timeout=REFINE_TICK)
+            except asyncio.TimeoutError:
+                pass
+            self._refresh.clear()
+
+    async def refine(self, limit: int = REFINE_BATCH) -> int:
+        """挑几张设置没跟上的重新处理。返回处理了几张；0 表示都是最新的。"""
+        jobs = self._stale(limit)
+        for job in jobs:
+            try:
+                result = await asyncio.to_thread(rework, job)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.exception("[style] 重新处理 %s 失败", job.candidate_id)
+                self._mark_rework(job, None, str(error)[:200] or type(error).__name__)
+                continue
+            self._mark_rework(job, result, None)
+        return len(jobs)
+
+    async def refine_all(self) -> None:
+        """一直做到没有要重新处理的（测试用）。"""
+        while await self.refine():
+            pass
+
+    def _stale(self, limit: int) -> list[Rework]:
+        with self.sessions() as db:
+            return [
+                Rework(
+                    candidate_id=candidate.candidate_id, user_id=candidate.user_id, project_id=candidate.project_id,
+                    target_id=candidate.target_id, folder=store.project_dir(candidate.user_id, candidate.project_id),
+                    source=target.source_file, raw=(candidate.request or {}).get("raw") or candidate.file, file=candidate.file,
+                    thumbnail=candidate.thumbnail, metrics=candidate.metrics or {}, scale=(candidate.request or {}).get("scale"),
+                    pairs=pairs, settings=settings, key=key,
+                )
+                for candidate, target, settings, pairs, key in views.stale_candidates(db, limit=limit)
+            ]
+
+    def _mark_rework(self, job: Rework, result: Optional[dict], error: Optional[str]) -> None:
+        """存下重新处理的结果；出错时只记下来（不再反复试），原来的成品照留。"""
+        with self.sessions() as db:
+            candidate = db.query(StyleCandidate).filter(StyleCandidate.candidate_id == job.candidate_id, StyleCandidate.status == "done").first()
+            fresh = candidate is not None and candidate.file == job.file
+            current = {candidate.file, candidate.thumbnail, (candidate.request or {}).get("raw")} if candidate is not None else set()
+            if fresh:
+                request = dict(candidate.request or {})
+                request["raw"] = job.raw
+                if result is None:
+                    request["post"] = {**job.key, "error": error}
+                else:
+                    request["post"], request["post_info"] = job.key, result["info"]
+                    candidate.file, candidate.thumbnail, candidate.flags = result["file"], result["thumbnail"], result["flags"]
+                candidate.request = request
+                db.commit()
+        if result is None:
+            return
+        if fresh:  # 换下来的旧成品删掉；旧版没有单独的模型原图，旧成品留着当模型原图
+            keep = {job.raw, result["file"], result["thumbnail"]}
+            store.remove(job.folder, [path for path in (job.file, job.thumbnail) if path and path not in keep])
+            self.announce(job.user_id, job.project_id, [job.target_id])
+        else:  # 处理的时候被删了或者换过了
+            store.remove(job.folder, [path for path in (result["file"], result["thumbnail"]) if path not in current])
 
     def announce(self, user_id: int, project_id: str, target_ids: list[str]) -> None:
         try:

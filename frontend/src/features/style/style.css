@@ -258,9 +258,17 @@ button.stx-candidate:hover { border-color: var(--stx-line-strong) !important; }
 .stx-export-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .stx-export-counts li { padding: 8px 10px; border-radius: 10px; background: var(--stx-field); color: var(--stx-muted); font-size: 12px; }
 .stx-export-counts strong { display: block; color: var(--stx-text); font-size: 18px; font-variant-numeric: tabular-nums; }
-.stx-settings { display: grid; gap: 12px; width: 280px; }
-.stx-settings label { display: grid; gap: 6px; color: var(--stx-muted); font-size: 12px; }
+.stx-settings { display: grid; gap: 10px; width: 300px; max-height: min(640px, calc(100vh - 120px)); overflow-y: auto; }
+.stx-settings > p { margin: -4px 0 0; }
+.stx-settings-field { display: grid; gap: 6px; color: var(--stx-muted); font-size: 12px; }
+.stx-settings-field .ant-slider { margin: 4px 28px 24px; }  /* 两端的刻度字居中在端点上，留出半个字宽 */
 .stx-settings-row { display: flex; align-items: center; gap: 8px; color: var(--stx-text); }
+.stx-settings-rule { width: 100%; margin: 2px 0; border: 0; border-top: 1px solid var(--stx-line); }
+.stx-palettes { display: grid; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--stx-field); }
+.stx-palette { display: grid; gap: 6px; color: var(--stx-muted); font-size: 12px; }
+.stx-palette ul { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 0; padding: 0; list-style: none; }
+.stx-palette li { display: inline-flex; align-items: center; gap: 3px; color: var(--stx-text); font-size: 11px; }
+.stx-palette p { margin: 0; }
 
 /* ---------- 窄屏 ---------- */
 @media (max-width: 1280px) {

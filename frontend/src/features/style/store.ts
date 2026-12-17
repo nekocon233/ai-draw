@@ -5,7 +5,7 @@ import type { Filter, SortMode } from './logic';
 import type { ProjectDetail, StyleEvent, Target } from './types';
 
 export type Backdrop = 'checker' | 'white' | 'dark';
-export type Compare = 'side' | 'slider' | 'lines' | 'result';
+export type Compare = 'side' | 'slider' | 'lines' | 'result' | 'raw';
 export type Zoom = 'fit' | 1 | 2;
 
 export interface Notice { key: string; projectId: string; name: string; done: number; failed: number }

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readStyleLink, styleLink } from '../src/features/style/deepLink.ts';
 import {
-  batches, choiceOf, durationText, estimateSeconds, exportPlan, matches, problemsOf, progressText, relativePath, reportCsv, scopeTargets, sortTargets, stateOf,
+  batches, choiceOf, durationText, estimateSeconds, exportPlan, matches, postOf, problemsOf, progressText, rawOf, refiningText, relativePath, reportCsv,
+  scopeTargets, sortTargets, stateOf,
 } from '../src/features/style/logic.ts';
 import type { Candidate, Group, Queue, Target } from '../src/features/style/types.ts';
 
@@ -86,7 +87,10 @@ test('估时间：按同时几张和别人排在前面的算', () => {
 });
 
 test('导出清单和 report.csv', () => {
-  const picked = target('角色/a.png', { candidates: [candidate('c1'), candidate('c2', { flags: [{ code: 'cut', text: '切口补了线' }] })], picked_id: 'c2', auto_id: 'c1' });
+  const picked = target('角色/a.png', {
+    candidates: [candidate('c1'), candidate('c2', { flags: [{ code: 'cut', text: '切口补了线' }], request: { post_info: { mode: 'compose', restored: 0.031 } } })],
+    picked_id: 'c2', auto_id: 'c1',
+  });
   const manual = target('角色/b.png', { manual: 'manual/b.png' });
   const empty = target('道具/"桌子",大.png');
   const plain = exportPlan([picked, manual, empty], false);
@@ -101,7 +105,7 @@ test('导出清单和 report.csv', () => {
   const lines = csv.trim().split('\r\n');
   assert.equal(lines.length, 4);
   assert.ok(lines[1].startsWith('角色/a.png,人工选的,c2,角色,0.98,0.8,'));
-  assert.ok(lines[1].endsWith(',切口补了线'));
+  assert.ok(lines[1].endsWith(',0.031,切口补了线'));
   assert.ok(lines[3].startsWith('"道具/""桌子"",大.png",没有结果，未导出'));
 });
 
@@ -111,4 +115,16 @@ test('上传分批，ZIP 单独一批', () => {
   assert.deepEqual(batches(files, 2, 40).map(batch => batch.map(item => item.name)), [['a.png', 'b.png'], ['pack.zip'], ['c.png'], ['d.png'], ['e.png']]);
   assert.equal(relativePath({ name: 'a.png', webkitRelativePath: 'x/a.png' } as File & { webkitRelativePath: string }), 'x/a.png');
   assert.equal(relativePath({ name: 'a.png', webkitRelativePath: '' } as File & { webkitRelativePath: string }, '角色'), '角色/a.png');
+});
+
+test('成品处理：默认设置、模型原图和重新处理的进度', () => {
+  assert.deepEqual(postOf({ count: 2, scale: null }), { mode: 'compose', colors: 'examples', texture: 0, restore: true });
+  assert.equal(postOf({ count: 2, scale: null, post: { mode: 'raw', colors: 'original', texture: 0.5, restore: false } }).mode, 'raw');
+  assert.equal(rawOf(candidate('c1', { request: { raw: 'cands/c1_raw.png' } })), 'cands/c1_raw.png');
+  assert.equal(rawOf(candidate('c1', { request: { raw: 'cands/c1.png' } })), null);  // 和成品是同一张
+  assert.equal(rawOf(candidate('c1')), null);
+  assert.equal(rawOf(null), null);
+  const counts = { queued: 0, running: 0, done: 4, failed: 0, targets: 2, converted: 2 };
+  assert.equal(refiningText({ ...counts, refining: 3 }), '按新设置处理中 · 还剩 3 张');
+  assert.equal(refiningText(counts), null);
 });
