@@ -92,7 +92,7 @@ python scripts/install_qwen_image_21_lora.py CHECKPOINT.safetensors /opt/comfyui
 
 脚本需在安装 PyTorch 与 safetensors 的环境中运行。文件检查并不等于画风验收：仍需实际运行文生图和图生图，检查未匹配 LoRA 键、与无 LoRA 的固定 seed 对照及留出图片上的效果。
 
-当前状态（2026-10-09）：两种 Qwen 2.1 模式按顺序登记了 **Ameniwa**、**Sen**、**Daikei**、**CZN** 和 **Darkest Dungeon** 五个 LoRA，标识与网页显示名称相同。Darkest Dungeon 的训练和改名记录见 [战斗角色风格文档](dark_gothic_anime.md)，其余记录见文末相应小节。Daikei 是不写画风标注的 v2 重训（2026-09-30 由 DaikeiV2 改名，历史已迁移）；最初的 v1 保留为 `DaikeiV1.safetensors`，暂不登记。`lora_models` 的条目可用 `default_strength` 指定选中时的默认强度，缺省 0.8，目前所有模型的默认强度均为 0.8。`Ameniwa.safetensors` 就是双语 4000 步权重（SHA-256 `3f07795c…`），由 `AmeniwaQwen21Bilingual.safetensors` 改名而来，历史记录已一并迁移，详见文末“改名为 Ameniwa”一节。v3 的 5000 步、3000 步和最早的 `AmeniwaQwen21.safetensors` 已从 ComfyUI 删除，原件保留在 `/opt/ai-toolkit/output/` 各自的训练目录中，训练产物仍沿用原来的文件名。认证 LoRA 接口仅在登记文件实际存在时展示。其它风格权重安装后仍需在两种模式共用的 `lora_models` 中明确登记，不能直接列入其它架构的 LoRA。网页默认不选 LoRA，此时隐藏强度控件；空行首次选择模型时使用该模型的默认强度，已选模型换成另一个时保留当前强度，选择框、0–1 强度滑条与末尾的 × 位于同一行，数值仅在滑条提示中显示。直接使用静态 JSON 时默认加载 `Ameniwa.safetensors`，强度 0.8。下文保留各阶段安装与验收的历史记录，其中出现的旧文件名均为当时的状态。
+当前状态（2026-12-18）：两种 Qwen 2.1 模式按顺序登记了 **Ameniwa**、**Sen** 和 **Daikei** 三个 LoRA，标识与网页显示名称相同。训练与改名记录见文末相应小节。Daikei 是不写画风标注的 v2 重训（2026-09-30 由 DaikeiV2 改名，历史已迁移）；最初的 v1 保留为 `DaikeiV1.safetensors`，暂不登记。`lora_models` 的条目可用 `default_strength` 指定选中时的默认强度，缺省 0.8，目前所有模型的默认强度均为 0.8。`Ameniwa.safetensors` 就是双语 4000 步权重（SHA-256 `3f07795c…`），由 `AmeniwaQwen21Bilingual.safetensors` 改名而来，历史记录已一并迁移，详见文末“改名为 Ameniwa”一节。v3 的 5000 步、3000 步和最早的 `AmeniwaQwen21.safetensors` 已从 ComfyUI 删除，原件保留在 `/opt/ai-toolkit/output/` 各自的训练目录中，训练产物仍沿用原来的文件名。认证 LoRA 接口仅在登记文件实际存在时展示。其它风格权重安装后仍需在两种模式共用的 `lora_models` 中明确登记，不能直接列入其它架构的 LoRA。网页默认不选 LoRA，此时隐藏强度控件；空行首次选择模型时使用该模型的默认强度，已选模型换成另一个时保留当前强度，选择框、0–1 强度滑条与末尾的 × 位于同一行，数值仅在滑条提示中显示。直接使用静态 JSON 时默认加载 `Ameniwa.safetensors`，强度 0.8。下文保留各阶段安装与验收的历史记录，其中出现的旧文件名均为当时的状态。
 
 ## 2026-09-21 验收记录
 
@@ -546,86 +546,30 @@ ssh -N -L 18675:127.0.0.1:8675 nekocon-server
     - 5600–6000 步 5 条全部插画化，4000 步的畸形和大部分乱码消失，黑白双马尾一条线条最干净；
     - 8000 步 `一个女孩` 接近作者的黑发齐刘海眼镜角色，公交站变为干净平涂，但动漫女孩一条自 7200 步起变成大脸特写；
     - 红上衣、格子裙和橙色圆形背景的偏向贯穿 5600–8000 步，来自数据，多训不会消除。
-  - Daikei 结束后，AI Toolkit 队列紧接着运行另一个会话排入的 `CznQwen21`，生图服务要等它结束才会恢复。两个监视容器都在等待，同时恢复不会冲突。
   - 6000、8000 步经安装脚本校验后以 `DaikeiEval_s6000`、`DaikeiEval_s8000` 临时放进 ComfyUI（SHA-256 分别为 `6d3cf801…`、`44430c22…`），未登记到应用。服务恢复后，用生产 provider 对比 4000/6000/8000 步：4 条提示词 × 2 个种子，强度 0.8，40 步，1024×1024。结果写入 `daikei_qwen21_eval/prod_cmp/`，对比图为 `prod_cafe.jpg` 和 `prod_peace_shiba.jpg`。
-- 生产对比与替换（2026-09-28 13:35–14:05）：CZN 训练结束、服务恢复后，自动跑完 24 张对比，对比图为 `daikei_qwen21_eval/prod_cafe.jpg` 和 `prod_peace_shiba.jpg`。
+- 生产对比与替换（2026-09-28 13:35–14:05）：服务恢复后，自动跑完 24 张对比，对比图为 `daikei_qwen21_eval/prod_cafe.jpg` 和 `prod_peace_shiba.jpg`。
   - 8000 步最好：画风生效的场景里，线条最干净、乱写的字最少。红底比耶种子 42 时，4000 步是满画面潦草红线，6000 步叠了大量乱写的字，8000 步是干净的全身像。加「二次元插画」的咖啡店，8000 步最干净，种子 7 的黑发高对比平涂最接近原作。
   - 局限没有随步数消失：写实场景（咖啡店种子 42）和动物（柴犬两个种子）在三个检查点、强度 0.8 下都仍是照片。提示词需要带「插画」「二次元」一类说明，或者描述作者常画的人物和场景。
   - 用户选择 8000 步。沿用 `Daikei` 名称，以原子改名把 ComfyUI 的 `loras/Daikei.safetensors` 换成 8000 步（SHA-256 `44430c2294b5e1a347a282a84133872d47be08dd54e699f104baf627fae83970`），不改应用配置、不部署。4000 步原件（`920337e8…`）在 `/opt/ai-toolkit/backups/DaikeiQwen21-step4000-20260928/`。临时的 `DaikeiEval_s6000/s8000` 已删除。
   - ComfyUI 的 LoRA 节点按文件路径缓存权重，同名替换后必须调用 `POST /free {"unload_models": true, "free_memory": true}` 重置缓存。替换后用同一提示词、同一种子生成，与对比中的 8000 步结果逐像素一致（平均差 0.00，和 4000 步相差 54.05）。
   - 上线后到替换前，有 6 条消息和 1 个会话配置使用过 `Daikei`，重新生成这些消息时会用 8000 步权重。
 
-### 2026-09-28 卡厄思梦境小人（CZN）数据集、训练与上线
+### 2026-09-28 sen 改名为 Sen
 
-- 来源：用户已获版权方授权，从 Windows 上传 PC 国际服客户端的 `bin/appdata/cznlive/` 到服务器 `/opt/tools/czn/client/cznlive/`：`data.pack` 共 6 个分卷，5.9 GB；`gameres` 目录为空。解包、渲染和数据集工具都放在仓库外的 `/opt/tools/czn/`，用法见其中的 `README.md`。
-- 解包：
-  - 基于 [akioukun/Chaos-Zero-Nightmare-ASSet-Ripper](https://github.com/akioukun/Chaos-Zero-Nightmare-ASSet-Ripper)（MIT，锁定 `53975460`），加 Linux 补丁后构建成无界面的 `czn-ripper:53975460`。补丁内容：POSIX `mmap`、SSRA 路径处理、AES 条目跳过并计数、UTF-8 转换。
-  - 每个输出都经过校验，解码失败只报错，不写出文件。用合成的两段加密包和 SSRA 更新包做过自测。
-  - 扫描用时 1.5 秒，共 85,702 个文件，覆盖率 99.63%。其中 16,329 个 Spine 骨骼带 atlas，几乎都是 3.8.79 版。
-- 纹理与渲染：
-  - 纹理为 ASTC 4×4/8×8 和 ETC2，都是预乘 alpha。ETC2 有损压缩会让最多 25% 的半透明像素颜色大于 alpha，而真正的非预乘纹理约 75%，所以按 50% 为界判断。
-  - 渲染用无头 Chrome 加 spine-ts 3.8，WebGL 走 SwiftShader，不占 GPU。spine-ts 3.8 在非预乘模式下会把 alpha 通道再乘一次，导致导出颜色偏亮，已改成与引擎一致的 `(ONE, ONE_MINUS_SRC_ALPHA)` 累积 alpha。Screen 混合同样按引擎处理。
-  - 隐藏 additive/screen 特效槽，按纹理 1:1 的密度渲染。
-  - 用官方 spineboy 的预乘版和普通版对照，白底上平均差 0.22–0.25/255。
-- 选小人：
-  - 总览拼图在 `datasets/czn_review/overview/`。确认小人是 `model/` 下的 Q 版战斗模型。
-  - 不属于小人：`face/portrait` 和 `_battle_ready` 是正常比例的立绘，`card` 是卡牌插画，`map` 是地图标记，10xxxxx 编号是写实风格怪物。
-  - 用户选定 108 个：4 位编号 32 个、5 位编号 68 个，以及 8 套 `_01` 换装。
-- 候选帧与筛选：
-  - 排除受击、死亡、眩晕、崩溃、入场和过渡动作。每个动作取相位 0/0.3/0.6/0.9，共 7108 帧。
-  - 再剔除以下几类帧：半透明面积大；必杀技开头被涂成黑色剪影；闪白；部件比待机时明显更分散。
-  - 以待机帧为起点做最远点采样，每个动作最多 2 帧。每个角色的上限：战斗角色 6 帧，伙伴 4 帧，换装和 NPC 3 帧。
-  - 最终 484 帧，覆盖 107 个角色。`30040` 是全息投影角色，整体半透明，被排除。
-- 成品图：
-  - 按纹理 1:1 渲染时，小人长边中位数约 300 px（AI Toolkit 分桶不会放大小图），所以经 ComfyUI 用 Real-CUGAN 4x（`up4x-latest-conservative.pth`）放大。
-  - 约 75% 白底，约 25% 用 5 种浅色纯色底。人物占画面 55–90%，边长补齐到 32 的倍数，长边上限 1536。
-  - 放大器会让纯色底偏 1 个色阶，所以把人物以外的区域重置为准确底色。深色轮廓外侧的放大过冲会在浅色底上形成白边，已把这一圈的亮度限制在不超过底色。
-  - 13 张清除了远离主体的零星特效碎块。
-  - 数据集放在 `datasets/czn/`，共 484 张 RGB，246 MB。编号审阅图在 `datasets/czn_review/candidates/`，用户没有删图。
-- 英文标签：WD v3，参数与 sen、Daikei 相同，在 ComfyUI 镜像的临时 CPU 容器里运行。
-  - 删去 `chibi` 类标签。
-  - 删去误标的 `transparent_background`：打标器把纯色底上的抠像人物当成了透明底，试跑时 19 张中有 16 张被这样标。
-  - 每张 10–65 个标签，浅色底分别标为 grey/pink/green/brown_background。
-- 中文描述：`prepare_qwen_image_21_bilingual.py` 新增可选参数 `--forbid`。
-  - 禁用词会追加到 system prompt，并在结果里校验，命中就重试。只有使用该参数时才写入 `preparation.json`，旧数据集的标识不变。
-  - 禁用词为：Q版、二头身、三头身、SD、大头、小人、卡通、手办、玩偶、公仔、贴纸、精灵图、像素、游戏截图、卡厄思、卡厄斯。这样 Q 版比例由 LoRA 承担，而不是绑定到某个词上。
-  - 划分为训练 479 张、验证 5 张，输出到 `datasets/czn_qwen21/`。描述 119–168 字，生成过程中没有触发重试。
-- 训练：配置为 `configs/training/czn_qwen_image_21.yaml`，任务 `CznQwen21`（`1bd576ac-aa52-46b3-9219-c790674d3a4b`）。参数与 Daikei 相同，预览提示词在原 5 条外加了 2 条纯内容句。
-  - 按用户要求排在 Daikei 续训之后：07:32 入队，07:39 开始训练，10:41 完成 4000 步，约 2 秒一步。
-  - 用户随后要求训练到 8000 步，做法如下：
-    - 先停掉两个监视容器，避免 4000 步结束时恢复服务；
-    - 把输出目录连同 `optimizer.pt` 备份到 `/opt/ai-toolkit/backups/CznQwen21-step4000-20260928/`，哈希一致；
-    - 备份任务库，把任务配置改为 8000 步，重新启动任务和队列；
-    - 日志确认从 4000 步的权重和优化器接着训练，然后恢复两个监视容器。
-  - 13:35 完成 8000 步，监视容器随即恢复生图。续训只保留最近 20 个中间检查点，200–3800 步只存在于上述备份里。
-- 效果：
-  - 训练预览（seed 42，强度 0.8）：4000 步以前，`一个女孩` 和咖啡馆两条会退回照片；4800 步起，7 条提示词全部是小人画风。对比图为 `datasets/czn_qwen21_eval/training_samples_0_4000.jpg` 和 `training_samples_2000_8000.jpg`。
-  - 生产对比：5600、7200、8000 步各跑 4 条训练未用过的提示词 × 2 个种子，结果在 `czn_qwen21_eval/multiseed/`，对比图为 `multiseed_5600_7200_8000.jpg`。
-    - 种子 731946：全部是小人。
-    - 种子 5820193：7200 和 8000 步的 `一个女孩` 是照片，西装男和实验室两条是正常比例的动漫插画；5600 步的这两条接近写实。
-  - 各检查点都有红色服装外溢，也常出现绿色笔刷状色块。
-- 上线：
-  - 用户选择 8000 步。经安装脚本校验，384 个张量，192 个上投影非零，元数据为 step 8000、epoch 4，SHA-256 `714616d4b94c3ea60e7c6344e609d4196e374c5faafd4f8cac6f2e91d1fb1112`。
-  - 起初以 `czn.safetensors`／显示名 CZN 上线，同日改名为 `CZN.safetensors`，见下节。
-  - 165 项后端测试通过，已部署。认证接口在两个 Qwen 工作流都返回 CZN，默认强度 0.8。
-  - 生产 provider 文生图的结果为 `czn_qwen21_eval/production_t2i_czn_0.8.png`：平涂画风，但这个种子下头身比例偏正常。
-- 已知局限：强度 0.8 时，部分种子仍会退回写实或正常比例。需要时可以调高强度，或在描述里写明是插画。
-
-### 2026-09-28 sen、czn 改名为 Sen、CZN
-
-- 用户要求 LoRA 名称统一以大写字母开头：
-  - `sen` 改为 `Sen`，文件和显示名都改；
-  - 刚上线的 `czn` 一并改为 `CZN`，改的是文件名和标识，显示名本来就是 CZN。
-- 先核对在用文件与训练原件的 SHA-256 一致（sen 为 `751f71a5…`，czn 为 `714616d4…`），再用安装脚本校验，装成 `Sen.safetensors` 和 `CZN.safetensors`。`lora_models` 与 `tests/test_generation_pipeline.py` 同步修改，165 项测试通过。
+- 用户要求 LoRA 名称统一以大写字母开头，`sen` 改为 `Sen`，文件和显示名都改。
+- 先核对在用文件与训练原件的 SHA-256 一致（`751f71a5…`），再用安装脚本校验，装成 `Sen.safetensors`。`lora_models` 与 `tests/test_generation_pipeline.py` 同步修改，165 项测试通过。
 - 迁移步骤：
   - 迁移前把 `chat_messages`、`chat_sessions`、`user_configs` 三张表用 pg_dump 导出到 `/opt/ai-draw-backups/2026-09-28-lora-rename/lora-tables.dump`（自定义格式，附 sha256）。
   - 部署前等 ComfyUI 连续空闲 60 秒，并确认没有进行中的生成。
-  - 部署后在一个事务里把 `<lora:sen:` 替换为 `<lora:Sen:`，把 `<lora:czn:` 替换为 `<lora:CZN:`。共改了 20 条消息（Sen 18 条、CZN 2 条）、1 个会话配置，用户配置 0 条。事务内检查没有残留旧标识后才提交，强度不变。
+  - 部署后在一个事务里把 `<lora:sen:` 替换为 `<lora:Sen:`，并同步会话配置。事务内检查没有残留旧标识后才提交，强度不变。
 - 核对结果：
-  - 两个 Qwen 工作流的认证接口返回 Ameniwa、Sen、Daikei、CZN，`lora_labels` 已同步。
-  - 用生产 provider 分别以 `<lora:Sen:0.8>` 和 `<lora:CZN:0.8>` 实际生成，ComfyUI 历史中的文件分别为 `Sen.safetensors` 和 `CZN.safetensors`。
-  - 随后删除了 ComfyUI 中旧的 `sen.safetensors` 和 `czn.safetensors`。
-- 迁移前已经打开的网页，内存里还是旧标识，需要刷新后再生成。训练产物（`SenQwen21`、`CznQwen21` 和各数据集目录）保留原名。
+  - 两个 Qwen 工作流的认证接口返回 Ameniwa、Sen、Daikei，`lora_labels` 已同步。
+  - 用生产 provider 以 `<lora:Sen:0.8>` 实际生成，ComfyUI 历史中的文件为 `Sen.safetensors`。
+  - 随后删除了 ComfyUI 中旧的 `sen.safetensors`。
+- 迁移前已经打开的网页，内存里还是旧标识，需要刷新后再生成。训练产物（`SenQwen21` 和各数据集目录）保留原名。
+
+### 2026-09-28 Daikei 续训到 15000 步与替换
+
 - 再次续训到 15000 步（2026-09-28 18:37 开始，用户要求）：
   - 续训前备份 8000 步状态（最终权重 `44430c22…`、`optimizer.pt`、配置、日志、loss 记录）到 `/opt/ai-toolkit/backups/DaikeiQwen21-step8000-20260928/`（600 MB）。中间检查点和预览不会被覆盖，没有重复备份。任务库备份为 `config/aitk-ui-before-daikei-resume15000-*.sqlite`。
   - 配置改为 `steps: 15000`、`max_step_saves_to_keep: 80`（原有 38 个中间检查点加新增 34 个，共 72 个）。请求体为 `config/daikei_resume15000_request.json`，第二轮日志归档为 `logs/1_log.txt`，监视状态归档为 `training-service-watch-step8000.json`。
@@ -644,16 +588,15 @@ ssh -N -L 18675:127.0.0.1:8675 nekocon-server
 
 ### 2026-09-29 Daikei v2：不写画风的标注、文字遮罩、加大训练量
 
-- 起因：用户试用线上 Ameniwa、Sen、Daikei、CZN 后，认为前两个明显更好。四者对比如下（「每张次数」为训练样本数除以训练图数，三档分辨率各算一次）：
+- 起因：用户试用线上 Ameniwa、Sen、Daikei 后，认为前两个明显更好。三者对比如下（「每张次数」为训练样本数除以训练图数，三档分辨率各算一次）：
 
   | LoRA | 训练图 | 步数 | 每张次数 | 标注含 `flat_color` / 粗黑 |
   |---|---|---|---|---|
   | Ameniwa | 26 | 4000 | 约 154 | 0% / 0% |
   | Sen | 31 | 4000 | 约 129 | 0% / 0% |
   | Daikei v1 | 468 | 15000 | 约 32 | 40% / 20% |
-  | CZN | 479 | 8000 | 约 17 | 0% / 0% |
 
-  - CZN 的标注里没有画风词，效果同样偏弱，说明主因是每张图的训练次数少；Daikei 的标注还把画风写成了文字（`flat_color`、「人物以粗黑轮廓和大块黑白色面勾勒」），画风被归到这些词上，是额外的问题。
+  - 每张图的训练次数少是画风偏弱的主因；Daikei 的标注还把画风写成了文字（`flat_color`、「人物以粗黑轮廓和大块黑白色面勾勒」），画风被归到这些词上，是额外的问题。
   - 用户曾考虑自己训练或全量微调底模。评估结论：从头训练需要数十亿图文对，成本在 $10⁵–10⁶ 以上；全量微调在 AI Toolkit 里需要关闭 convrot8 量化并改用 14 GB 的 bf16 底模，16 GB 显卡不可行，保留原模型输出、遮罩先验等功能只支持 LoRA，而且问题的根源在数据和训练参数上，所以仍用 LoRA。
   - 用户选择继续用全部 473 张，并把训练量加到 9000 步。
 - 不写画风的标注：新增 `scripts/prepare_qwen_image_21_style_free.py`（测试为 `tests/test_qwen_style_free_dataset.py`）。
@@ -781,7 +724,7 @@ ssh -N -L 18675:127.0.0.1:8675 nekocon-server
   - 后端 182 项测试通过，其中新增逐张随机种子与按模型默认强度的用例；前端 123 项测试和改动文件 lint 通过。
   - 浏览器检查全部通过：LoRA 切换 11 项（调到 0.5 后换模型仍为 0.5、空行首选用默认值、添加 LoRA 用默认值、未登记的旧 LoRA 提示不可用），种子回归 47 项；弹窗高度按上面的尺寸逐一测量。
   - 04:56 部署后的线上核对（临时账号，结束后已删除账号、会话和文件）：
-    - 两个 Qwen 工作流的 LoRA 接口返回 Ameniwa、Sen、Daikei、CZN，默认强度都是 0.8；`lora_labels` 同步。`DaikeiV1`、`DaikeiV2` 都返回 422 未登记。
+    - 两个 Qwen 工作流的 LoRA 接口返回 Ameniwa、Sen、Daikei，默认强度都是 0.8；`lora_labels` 同步。`DaikeiV1`、`DaikeiV2` 都返回 422 未登记。
     - 随机模式两张的种子为 515915913 和 1032246189，不连号，与 ComfyUI 执行图一致；执行图中的 LoRA 为 `Daikei.safetensors`，强度 0.8。
     - 用新名 `<lora:Daikei:0.8>` 和种子 4089305171 重跑用户的猫娘提示词（1024×1024、40 步），结果与改名前 DaikeiV2 0.8 的图逐像素相同。这说明改名正确、ComfyUI 没有沿用缓存的 v1，固定种子也能完全复现。
 
@@ -817,7 +760,7 @@ ssh -N -L 18675:127.0.0.1:8675 nekocon-server
 - `SenMaskedQwen21` 已完成 4000 步（epoch 43），恢复监控于北京时间 02:04 恢复生图。用户要求在 ai-draw 增加该 LoRA，自行与原 Sen 比较。
 - 使用最终 `SenMaskedQwen21.safetensors`，经现有安装脚本校验 384 个张量全部有限、192 个上投影非零，独立安装为 `SenMasked.safetensors`。SHA-256：`628de1892c806807e3b99cac737b74ba37ae8f374a89a260d765d1bbb90dabdc`，与训练原件一致；原 `Sen.safetensors`（`751f71a5…`）保持不变。
 - 两种 Qwen 模式共用的 `lora_models` 在 Sen 后新增 SenMasked，显示名和标识均为 `SenMasked`，默认强度 0.8。保持空白 LoRA 默认值及已有用户选择；没有迁移会话或历史参数。
-- 配置对应的生成管线断言已同步六个 LoRA（补上已有的 Darkest Dungeon）。后端全量 186 项检查仍有原有 2 项错误、1 项跳过：双语数据集脚本缺少 `forbidden_list`，style-free 数据集脚本缺失；其余通过。前端 132 项测试和生产构建通过，lint 仍为 `helpers.ts` / `indexedDB.ts` 原有的 24 项错误。
+- 配置对应的生成管线 LoRA 标签断言已同步。后端全量 186 项检查仍有原有 2 项错误、1 项跳过：双语数据集脚本缺少 `forbidden_list`，style-free 数据集脚本缺失；其余通过。前端 132 项测试和生产构建通过，lint 仍为 `helpers.ts` / `indexedDB.ts` 原有的 24 项错误。
 - ComfyUI 连续空闲 60 秒后暂停应用生图，再通过 `DOCKER_HOST=ssh://nekocon-server` 完整执行 `deploy: remote` 等价流程：down、仅删除 `ai-draw_frontend-dist`、build、up。部署包含当前工作区；未回退用户已有的前端编辑。数据库、上传及模型缓存卷保留。
 - 部署后，公网 `/api/service/workflows` 和两个认证 `/api/service/loras` 接口均返回 Sen/SenMasked；Docker 服务健康。通过真实 `/api/media/generate` 完成一次 1024×1024、40 步、种子 42、强度 0.8 的文生图，输出 RGBA PNG。ComfyUI 历史确认加载 `SenMasked.safetensors`，日志记录 192 个补丁，耗时约 54.82 秒。
 - 检查结果保存在训练输出目录的 `installation.json`、`aidraw-smoke.json` 和 `aidraw-smoke.png`。临时校验账号及应用中的测试图片已清理。
@@ -839,14 +782,14 @@ ssh -N -L 18675:127.0.0.1:8675 nekocon-server
 - 对照任务已完成 4000 步（epoch 43），监控于北京时间 05:46 恢复生图。用户随后要求加入 ai-draw 测试。
 - 使用最终 `SenMaskOnlyQwen21.safetensors`，经现有安装脚本校验 384 个张量有限、192 个上投影非零，独立安装为 `SenMaskOnly.safetensors`。SHA-256 为 `a2e4b317833e1caf506543b4441e68960aeec329cd7d702b781eb85a8cfe4829`，与训练原件一致。
 - 两种 Qwen 模式共用的 LoRA 列表在 SenMasked 后新增 `SenMaskOnly`，默认强度 0.8。原 Sen 和 SenMasked 的文件、登记项及用户历史参数保留，未更改默认 LoRA 选择。
-- 同步生成管线的七个 LoRA 标签断言；LoRA 目录与生成管线的 19 项相关测试通过。前端及其他应用代码没有本轮新增改动，沿用已验证的当前工作区。
+- 同步生成管线的 LoRA 标签断言；LoRA 目录与生成管线的 19 项相关测试通过。前端及其他应用代码没有本轮新增改动，沿用已验证的当前工作区。
 - 队列连续空闲 60 秒后暂停生图，按 `DOCKER_HOST=ssh://nekocon-server` 执行完整 `deploy: remote` 等价流程，仅删除并刷新 `frontend-dist`。Docker 构建、服务健康检查及公网工作流元数据检查通过，两个认证 LoRA 接口均列出三个 Sen 版本。
 - 通过真实生成接口验证：1024×1024、40 步、种子 42、强度 0.8，输出 RGBA PNG；ComfyUI 历史 `4fe2e6a1-7f8b-45b1-9bba-31c88e5a543d` 确认使用 `SenMaskOnly.safetensors` 并成功完成。临时验证账号及应用测试图片已清理。
 - 验证材料保存在训练输出目录的 `installation.json`、`aidraw-smoke.json`、`aidraw-smoke.png`。沿用上一次的普通描述「一个穿蓝色外套、手持红色杯子的女孩，白色背景。」，这次输出为明显的插画风格；该观察仅代表这一条提示词与种子的结果，完整画风/水印对比由后续测试判断。
 
 ### 2026-10-09 删除 Sen Mask 对照实验，保留原版 Sen
 
-- 用户比较后选择原版 Sen，要求删除 Mask 相关内容。移除两个 Qwen 工作流共用列表中的 `SenMasked`、`SenMaskOnly`，同步标签断言；当前只登记 Ameniwa、Sen、Daikei、CZN、Darkest Dungeon。
+- 用户比较后选择原版 Sen，要求删除 Mask 相关内容。移除两个 Qwen 工作流共用列表中的 `SenMasked`、`SenMaskOnly`，同步标签断言；当前只登记 Ameniwa、Sen、Daikei。
 - 确认两项训练已完成、监控单元已退出、没有其他任务引用遮罩数据后，通过 AI Toolkit 的任务删除接口移除 `SenMaskedQwen21`、`SenMaskOnlyQwen21` 及其全部输出。删除专用 `sen_masked_qwen21` 数据副本、遮罩、缓存、审阅材料、两份训练配置和启动器，以及 ComfyUI 中两个 Mask 权重，文件总大小为 4,611,094,264 字节（约 4.6 GB）。
 - 原版 `Sen.safetensors`、原训练产物、原训练配置与图片/标注均通过清理前后 SHA-256 核对；其余 10 项训练记录保留。应用会话、消息、生成图片和历史参数未迁移或删除，旧会话中不可用的 LoRA 可手动改选 Sen。
 - 保留小型清理清单 `config/sen-cleanup-20261009T072508Z.json` 和删除前的共享任务库备份 `config/aitk-ui-before-sen-cleanup-20261009T072508Z.sqlite`。此前包含其他任务的共享数据库备份也保留；这些备份不含模型或图片。

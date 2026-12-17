@@ -87,7 +87,7 @@ ai-draw 采用 FastAPI + React 前后端分离架构。生成任务分发到 Com
 | `minimax_h3_ref` | MiniMax H3 · 动作参考 | ComfyUI / MiniMax H3 Ref2VA | 角色图 + 1–8 张有序姿势图或一段动作视频 | 视频（默认无声，可选音频） |
 | `minimax_h3_face` | MiniMax H3 · 换人 | ComfyUI / MiniMax H3 Ref2VA + SAM3 | 主体图 + 1–8 张有序参考图或一段动作视频（参考视频先经 SAM3 蒙版） | 视频（默认无声，可选音频） |
 
-- Qwen-Image-2.1 的两条执行工作流共用一个生成方式，按有没有参考图自动切换。可选 LoRA 有 Ameniwa、Sen、Daikei、CZN 和 Darkest Dungeon，在 `lora_models` 里登记。官方模型、ComfyUI 依赖和 AI Toolkit LoRA 训练见 [Qwen-Image-2.1 接入说明](docs/qwen_image_21.md)。
+- Qwen-Image-2.1 的两条执行工作流共用一个生成方式，按有没有参考图自动切换。可选 LoRA 有 Ameniwa、Sen 和 Daikei，在 `lora_models` 里登记。官方模型、ComfyUI 依赖和 AI Toolkit LoRA 训练见 [Qwen-Image-2.1 接入说明](docs/qwen_image_21.md)。
 - Qwen 和 H3 可以固定种子，留空为随机；固定种子时第 n 张用种子 + n − 1。
 - `agy_image` 只对 `AGY_IMAGE_OWNER_ID` 指定的账号可见。启用和登录见 [Antigravity 订阅生图](docs/antigravity_image.md)。
 - 动作参考视频的用法、模型安装和数据迁移见 [MiniMax H3 动作参考](docs/minimax_h3_reference.md)。
@@ -431,7 +431,6 @@ Docker 构建是最终的可部署构建路径，但 Dockerfile 不跑单元测�
 | [docs/architecture.md](docs/architecture.md) | 生成链路的模块边界 |
 | [docs/qwen_image_21.md](docs/qwen_image_21.md) | Qwen-Image-2.1 接入、模型文件和 LoRA 训练 |
 | [docs/qwen_image_21_upstream_review.md](docs/qwen_image_21_upstream_review.md) | Qwen-Image-2.1 上游工作流与训练问题复核 |
-| [docs/dark_gothic_anime.md](docs/dark_gothic_anime.md) | Darkest Dungeon 风格 LoRA 的数据与训练 |
 | [docs/minimax_h3_reference.md](docs/minimax_h3_reference.md) | MiniMax H3 动作参考视频 |
 | [docs/prompt_presets.md](docs/prompt_presets.md) | 提示词预设和扩写助手 |
 | [docs/image_mentions.md](docs/image_mentions.md) | `@图片N` 参考图引用 |

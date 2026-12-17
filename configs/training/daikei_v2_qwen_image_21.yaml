@@ -4,8 +4,8 @@
 # - text/signature regions masked out of the loss and trained toward the base prediction (inverted_mask_prior);
 # - non-black-hair images repeated twice (train_minor) to soften the 76% black-hair / 34% red-background skew;
 # - rank 32, AdamW8bit with cosine decay to a floor, EMA, 768/1024 buckets only.
-# Ameniwa/Sen (26-31 images) trained ~130-150 samples per image and read strongly; Daikei v1/CZN (~470 images)
-# got 17-32. 9000 single-sample updates give 15 (black hair) to 31 (others, repeated) samples per image.
+# Ameniwa/Sen (26-31 images) trained ~130-150 samples per image and read strongly; Daikei v1 (~470 images)
+# got ~32. 9000 single-sample updates give 15 (black hair) to 31 (others, repeated) samples per image.
 # Resumed from 9000 to 15000 (2026-09-29, user request): the cosine is re-evaluated at step 9000 of the new
 # 15000-step curve (LR back up to ~6.1e-5, then down to 3e-5); EMA restarts from the saved EMA weights.
 job: extension

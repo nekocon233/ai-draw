@@ -83,7 +83,7 @@ class FakeAiDraw:
         if path == "/api/service/loras":
             return 200, {"workflow": query.get("workflow", [""])[0],
                          "models": [{"value": "Sen", "label": "Sen", "default_strength": 0.8},
-                                    {"value": "Darkest Dungeon", "label": "Darkest Dungeon", "default_strength": 0.8}]}
+                                    {"value": "Custom Style", "label": "Custom Style", "default_strength": 0.8}]}
         if path == "/api/prompt/presets":
             return 200, {"presets": [{"id": "pose", "title": "参考姿势", "prompt": "按图2姿势。", "workflow_ids": None}]}
         if path == "/api/chat/save":
@@ -206,7 +206,7 @@ class CliTests(unittest.TestCase):
         out_dir = self.root / "out"
         job = self.root / "art" / "jobs" / "heroine.jsonl"
         code, result, err = self.run_cli(
-            "gen", "--session", "session-1", "--prompt", "侧视立绘", "--lora", "Sen:0.6", "--lora", "darkest dungeon",
+            "gen", "--session", "session-1", "--prompt", "侧视立绘", "--lora", "Sen:0.6", "--lora", "custom style",
             "--count", "2", "--size", "768x1024", "--seed", "7", "--out", str(out_dir), "--job", str(job), "--step", "style")
         self.assertEqual(code, 0, err)
         self.assertEqual(result["status"], "completed")
@@ -220,7 +220,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(generates), 2)
         self.assertEqual(generates[0]["task_id"], generates[1]["task_id"])
         self.assertEqual(generates[0]["message_id"], saves[0]["message_id"] + "-reply")
-        self.assertEqual(generates[0]["lora_prompt"], "<lora:Sen:0.6> <lora:Darkest Dungeon:0.8>")
+        self.assertEqual(generates[0]["lora_prompt"], "<lora:Sen:0.6> <lora:Custom Style:0.8>")
         self.assertEqual(generates[0]["workflow_options"], {"qwen_fixed_seed": 7})
         self.assertFalse(generates[0]["use_original_size"])
         events = [json.loads(line)["event"] for line in job.read_text().splitlines()]

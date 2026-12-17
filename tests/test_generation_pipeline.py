@@ -61,8 +61,7 @@ class ProviderPipelineTests(unittest.IsolatedAsyncioTestCase):
                 catalog.validate(GenerationParameters('x', workflow=workflow, count=17, reference_image=png_base64()))
         for workflow in ("qwen_image_21_t2i", "qwen_image_21_i2i"):
             self.assertEqual(catalog.describe(workflow)["lora_labels"],
-                             {"Ameniwa": "Ameniwa", "Sen": "Sen",
-                              "Daikei": "Daikei", "CZN": "CZN", "Darkest Dungeon": "Darkest Dungeon"})
+                             {"Ameniwa": "Ameniwa", "Sen": "Sen", "Daikei": "Daikei"})
         self.assertEqual(catalog.describe("gpt_image")["lora_labels"], {})
         params = GenerationParameters("audio and video", workflow="minimax_h3", workflow_options={"h3_duration": "10"})
         await registry.get("comfyui_minimax_h3").provider.generate(ProviderInput(params, ("start", None, None), "end"))
