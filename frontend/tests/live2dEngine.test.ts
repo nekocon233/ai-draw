@@ -55,6 +55,28 @@ test('keyframes hold flat stretches and never overshoot', () => {
   near(engine.sample(rows, 10)[0], 5);
 });
 
+test('eased keyframes slow down on the marked side only, and unmarked data stays as it was', () => {
+  const rows = [[0, 0], [10, 10], [20, 20]];
+  const at = (ease: Action['ease'], frame: number) => engine.evaluate({ ...action({ x: rows }), ease }, frame).x[0];
+  const speed = (ease: Action['ease'], frame: number) => (at(ease, frame + 1e-3) - at(ease, frame - 1e-3)) / 2e-3;
+  // 一路往上的中间那一帧本来是匀速穿过去的
+  near(speed(undefined, 10), 1, 1e-3);
+  near(at({}, 7.3), at(undefined, 7.3));
+  // 缓入：到第 10 帧时慢下来，出去的一段照常
+  near(speed({ x: [[10, 'in']] }, 9.999), 0, 2e-3);
+  assert.ok(speed({ x: [[10, 'in']] }, 10.001) > .5);
+  // 缓出：从第 10 帧慢慢起步，进来的一段照常
+  near(speed({ x: [[10, 'out']] }, 10.001), 0, 2e-3);
+  assert.ok(speed({ x: [[10, 'out']] }, 9.999) > .5);
+  // 两头都缓：停一下；数值仍然经过关键帧，也不会冲过头
+  near(at({ x: [[10, 'both']] }, 10), 10);
+  near(speed({ x: [[10, 'both']] }, 9.999), 0, 2e-3);
+  near(speed({ x: [[10, 'both']] }, 10.001), 0, 2e-3);
+  for (let frame = 0; frame <= 20; frame += .25) assert.ok(at({ x: [[10, 'both']] }, frame) <= 20 + 1e-9 && at({ x: [[10, 'both']] }, frame) >= -1e-9);
+  // 别的通道、别的帧上的标记不影响这一段
+  near(at({ y: [[10, 'both']], x: [[20, 'out']] }, 7.3), at(undefined, 7.3));
+});
+
 test('waves start at zero and repeat every loop', () => {
   const clip = action({ hip: { waves: [[[3, 2, 40]], [[1, 1, 10, 5]]] } });
   near(engine.evaluate(clip, 0).hip[0], 0); near(engine.evaluate(clip, 0).hip[1], 0);
@@ -69,6 +91,21 @@ test('springs settle into a loop: the last frame leads back to the first', () =>
   assert.deepEqual(first, again);
   assert.ok(Math.hypot(middle[4], middle[5]) > .5);
   assert.deepEqual([middle[0], middle[1]], [0, 0]);
+});
+
+test('a one-shot action starts from rest, does not depend on how it ends, and holds the last frame', () => {
+  const once = (end: number) => {
+    // 24～30 帧定住：单调曲线的切线只看相邻两段，所以 24 帧以前两段动作完全一样
+    const clip = { ...action({ hip: [[0, 0, 0], [10, 12, 4], [24, 0, 0], [30, 0, 0], [36, end, 0], [48, end, 0]] }), loop: false };
+    const baked = engine.bake(character(), clip)!;
+    return (frame: number) => { baked.sample(frame); return [...baked.chains.tail.xy]; };
+  };
+  const calm = once(0), wild = once(-20);
+  assert.ok(calm(0).every(value => Math.abs(value) < 1e-9), '第 0 帧弹簧在静止位置');
+  for (const frame of [2, 9.5, 17, 23.9]) assert.deepEqual(calm(frame), wild(frame), `第 ${frame} 帧不该受后面的动作影响`);
+  assert.ok(Math.hypot(calm(12)[4], calm(12)[5]) > .3, '胯动起来以后发梢在甩');
+  assert.notDeepEqual(calm(47.999), wild(47.999));
+  assert.deepEqual(wild(48 * (1 - 1e-9)), wild(47.99999));
 });
 
 test('a sway slider bends the hair even in a still pose, and the root stays put', () => {

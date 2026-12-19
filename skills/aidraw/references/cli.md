@@ -124,6 +124,8 @@ aidraw slot                                                        # 生成槽�
 aidraw stop [--task ID]                                            # 停止自己账号的任务（先问用户）
 aidraw workflows | aidraw loras | aidraw presets [--workflow ID]
 aidraw job show art/jobs/heroine.jsonl                             # 读任务日志
+aidraw live2d list                                                 # 自己的 Live2D 工程
+aidraw live2d export <工程> --to <游戏目录> --key heroine [--job …]  # 角色交付到 Phaser 游戏，见 live2d.md
 ```
 
 抠图只用后端的背景处理算法：InSPyReNet、BiRefNet、rembg 共 13 种，参数和网页一致，没有换色或颜色键。

@@ -150,3 +150,6 @@
   .l2d-create-foot { flex-wrap: wrap; justify-content: flex-end; }
   .l2d-create-foot > span:first-child { flex: 1 0 100%; }
 }
+.l2d-side-choice { display: flex; margin-top: 14px; }
+.l2d-side-choice > span:last-child { display: grid; gap: 2px; }
+.l2d-side-choice small { color: var(--l2d-muted); font-size: 12px; }

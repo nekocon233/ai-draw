@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readStudioLink, studioLink } from '../src/features/live2d/deepLink.ts';
-import { channelValues, fieldModel, fixed, matchesPart, panelModels, partTree } from '../src/features/live2d/document.ts';
+import { channelValues, fieldModel, fixed, matchesPart, panelModels, partTree, rangeProblem, usedRange, widerThan } from '../src/features/live2d/document.ts';
 import { setPartsHidden } from '../src/features/live2d/edits.ts';
 import { HISTORY_LIMIT, record, redo, startHistory, undo } from '../src/features/live2d/history.ts';
 import { traceOutline, warpPoints } from '../src/features/live2d/outline.ts';
@@ -135,4 +135,22 @@ test('an action that plays once holds its last moment', () => {
 
 test('tiny negative numbers are not shown as minus zero', () => {
   assert.deepEqual([fixed(-.04, 1), fixed(-.06, 1), fixed(0, 2), fixed(12.345, 1)], ['0.0', '-0.1', '0.00', '12.3']);
+});
+
+test('the range an action uses covers keys and waves, and a new range may not cut into it', () => {
+  const evaluate = (clip: Action, frame: number) => {
+    const rows = clip.channels.faceX as number[][];
+    const at = rows.findIndex(row => row[0] >= frame);
+    return { faceX: [at <= 0 ? rows[0][1] : rows[at - 1][1] + (rows[at][1] - rows[at - 1][1]) * (frame - rows[at - 1][0]) / (rows[at][0] - rows[at - 1][0])] };
+  };
+  assert.deepEqual(usedRange([action()], 'faceX', 0, evaluate), [0, 5]);
+  assert.equal(usedRange([action()], 'blush', 0, evaluate), null);
+  const field = character().controls.faceX.fields[0];
+  assert.equal(rangeProblem(-20, 20, field, [0, 5]), null);
+  assert.match(rangeProblem(1, 20, field, null)!, /静止时的数值 0\.0/);
+  assert.match(rangeProblem(-20, 3, field, [0, 5])!, /用到了 0\.0～5\.0/);
+  assert.match(rangeProblem(4, 4, field, null)!, /小于最大值/);
+  assert.match(rangeProblem(Number.NaN, 4, field, null)!, /最小值和最大值/);
+  assert.ok(widerThan({ ...field, min: -20 }, [-12, 12]));
+  assert.ok(!widerThan(field, [-12, 12]) && !widerThan({ ...field, min: -5 }, [-12, 12]) && !widerThan({ ...field, max: 20 }, undefined));
 });

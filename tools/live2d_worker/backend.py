@@ -76,6 +76,17 @@ class Backend:
                 return job["project_id"]
             raise
 
+    def deliver_action(self, job_id: str, package: bytes, report: dict) -> Optional[str]:
+        """交新动作，由 ai-draw 并进工程。返回加进去的动作编号。"""
+        try:
+            return self.call("POST", f"/api/live2d/worker/jobs/{job_id}/action", data={"report": json.dumps(report, ensure_ascii=False)}, files={"file": ("action.zip", package, "application/zip")}, timeout=300)["action"]
+        except NotMine:
+            # 上一次其实收到了，只是没来得及回答
+            job = self.call("GET", f"/api/live2d/jobs/{job_id}")
+            if job["status"] == "done":
+                return job.get("action")
+            raise
+
     def project(self, project_id: str) -> dict:
         return self.call("GET", f"/api/live2d/projects/{project_id}")
 

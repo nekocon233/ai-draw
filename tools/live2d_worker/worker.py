@@ -16,6 +16,7 @@ import time
 import traceback
 from typing import Callable, Optional
 
+import action
 import agents
 import build
 import nano
@@ -27,7 +28,10 @@ from backend import Backend, BackendError, NotMine
 from task import Task
 
 ABILITY_SECONDS = 120
-HANDLERS: dict[str, Callable[[Task], None]] = {"split": split.run, "redraw": redraw.run, "build": build.run}
+HANDLERS: dict[str, Callable[[Task], None]] = {
+    "split": split.run, "redraw": redraw.run,
+    "build": lambda task: (action.run if task.job.get("kind") == "action" else build.run)(task),  # 给做好的角色加动作，也在制作这条线上
+}
 
 
 def look_around() -> dict:

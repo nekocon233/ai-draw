@@ -1,6 +1,6 @@
 ---
 name: aidraw
-description: "用本机 ai-draw（https://aidraw.nekocon.cn）为游戏或其他项目生成、处理图片和动画素材，并在 ai-draw 网页里让用户预览、选用、写意见后再继续。覆盖文生图、参考图生图（可叠 LoRA）、GPT Image 编辑、首帧驱动的视频转序列帧、抠图、放大、把处理好的素材发回会话、按项目规格交付，以及接手用户在网页里的编辑（编辑帧、编辑）。用户说“用 ai-draw 出图”“AI 生图”“做立绘/道具/图标/可平铺背景”“做待机/动作动画”“序列帧”“换正式美术”“用 LoRA 画”“在 ai-draw 里挑图”时使用。"
+description: "用本机 ai-draw（https://aidraw.nekocon.cn）为游戏或其他项目生成、处理图片和动画素材，并在 ai-draw 网页里让用户预览、选用、写意见后再继续。覆盖文生图、参考图生图（可叠 LoRA）、GPT Image 编辑、首帧驱动的视频转序列帧、抠图、放大、把处理好的素材发回会话、按项目规格交付，以及接手用户在网页里的编辑（编辑帧、编辑），还能把 Live2D Studio 做好的角色交付到 Phaser 游戏（aidraw live2d export）。用户说“用 ai-draw 出图”“AI 生图”“做立绘/道具/图标/可平铺背景”“做待机/动作动画”“序列帧”“换正式美术”“用 LoRA 画”“在 ai-draw 里挑图”“把 Live2D 角色放进游戏”时使用。"
 ---
 
 # ai-draw 生图工作流
@@ -176,6 +176,7 @@ ai-draw 会话是用户挑图和编辑的地方，只放四类内容：
 | 横向可平铺的墙、地、天花板 | [recipe-tileable.md](references/recipe-tileable.md) |
 | 序列帧动画（待机、动作），以及用户在「编辑帧」里改过的动画 | [animation.md](references/animation.md) |
 | 交付到 Phaser 项目 | [phaser-delivery.md](references/phaser-delivery.md) |
+| Live2D Studio 的角色交付到 Phaser 游戏（运行时、表情、说话、工作室） | [live2d.md](references/live2d.md) |
 
 本地脚本在 `scripts/`，运行 `python3 <脚本> -h` 查看参数：
 

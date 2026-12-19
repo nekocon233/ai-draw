@@ -31,7 +31,7 @@ SYSTEM = """你是资深 2D 角色动画师，做过很多 Live2D 级别的立�
 只输出一个 JSON 对象，不要代码块标记，不要解释。左右一律按画面说，不按角色自己的左右手。全部用简体中文，id 用小写英文。
 
 字段：
-- suitable：能不能做。要求单个角色、全身入镜、没有被画面裁掉、正面或四分之三侧面、背景干净。不满足时为 false。
+- suitable：能不能做。要求单个角色、全身入镜、没有被画面裁掉、%(view)s、背景干净。不满足时为 false。
 - problems：给用户看的提醒，没有就是空数组。例如“左脚被画面裁掉了一点，动起来会看到切口”。
 - name：2～8 个字的角色称呼。
 - character：角色描述，数组，每项一句话，按 头、身体、左臂、右臂、腿、其他 的顺序。写清颜色、形状、各部分在哪里、谁挡住谁，动画师要靠它认出每一处。
@@ -51,7 +51,7 @@ images 每项：{"id", "title", "draw", "skip", "split", "labels", "hair", "seet
 - engine：本地拆层模型一次两分半钟就能拆完，眼珠、上睫毛、眉毛、嘴拆得很好，没有被头饰压住的前发也可以，这几样写 "seethrough"。它经常把上衣和裙子、裤子和腿、头发和尾巴粘在一起，会漏掉动物耳朵，也不补画被挡住的部分，所以脸底、后脑头发、衣服、手臂、腿、鞋、头饰、武器、尾巴、飘带都写 "nanobanana"。
 - z：前后次序，大的在前。参考：尾巴 -1，后脑头发 0，动物耳朵 0.5，身后的飘带 1，腿 2，裤子或裙子 3，上衣 5，腰带 5.4，武器 5.6，手臂 6，脸 7，围巾 8，眼珠 12，睫毛 14，前发 16，头饰 18。谁挡住谁要以画面为准。
 
-必须有的图：后脑头发（完整一片，被脸和刘海挡住的部分也画上）、前发（刘海、鬓发、呆毛）、脸底（split 为 "face"，draw 里写“两只完全空白的纯白色眼睛”，skip 里写上虹膜、瞳孔、高光、睫毛、眉毛、嘴）、眼珠（完整的椭圆，包括瞳孔和高光）、上睫毛（眼睛中间留白）、上身躯干（没有手臂，连着一段脖子）、腿（从大腿根到脚）、每条手臂。
+必须有的图：后脑头发（完整一片，被脸和刘海挡住的部分也画上）、前发（刘海、鬓发、呆毛）、脸底（split 为 "face"，draw 里写“%(eyes)s”，skip 里写上虹膜、瞳孔、高光、睫毛、眉毛、嘴）、眼珠（完整的椭圆，包括瞳孔和高光）、上睫毛（眼睛中间留白）、上身躯干（没有手臂，连着一段脖子）、腿（从大腿根到脚）、每条手臂。
 
 hints 每项：{"id", "title", "ask"}，ask 写“只去掉……，露出……”，再列出必须保持不变的东西。有刘海就一定要有一张去掉刘海、鬓发和呆毛的。
 expressions 每项：{"id", "title", "ask"}，ask 写“只改……：……”。一定要有自然闭眼（id 为 closed）。其余按 story 的需要挑，例如微笑、吃惊、害羞、打喷嚏，嘴型要各不相同。小道具的 ask 写“只在画面空白处加一个……，完全不碰到角色”。
@@ -172,16 +172,44 @@ def parse_reply(text: str) -> dict:
         raise PlanError("清单没有写完整，请再试一次") from error
 
 
-def make_plan(image: str, wish: str = "", model: Optional[LanguageModel] = None) -> dict:
-    """image 是 data URL。wish 是用户对动作的要求。"""
-    ask = f"输出格式示例（另一个角色，内容有删节）：\n{json.dumps(EXAMPLE, ensure_ascii=False)}\n\n请为附图里的角色写一份完整的清单。"
+# 横版游戏用的正侧面角色：之后要加走、跑、跳，四肢分近侧、远侧，被挡住的地方都要画完整
+SIDE_NOTE = """这张是正侧面、朝画面右边的角色，要做成横版游戏里能走、跑、跳的角色。清单照下面改，和上面的要求不一致时以这里为准：
+- 正侧面本身不算不能做，suitable 不因为这个写 false。
+- 正侧面只看得见一只眼睛：脸底的 draw 写“看得见的那一只眼睛完全空白、纯白色”，不要写两只，也不画远侧的眼睛；眼珠、睫毛、眉毛和表情都只管这一只。
+- 近侧和远侧的手臂、腿都单独一张图，split 写 "none"，不要用 "pair"：它们前后叠在一起，按画面左右分不开。名字写“近侧的腿”“远侧的腿”“近侧的手臂”“远侧的手臂”，title 也这样写。
+- 每条腿从大腿根画到鞋：被裙子、衣摆和另一条腿挡住的部分都要画完整，大腿要画到裙子里面的大腿根。每条手臂从肩画到手，被身体挡住的部分也画完整。远侧的腿和手臂 z 比身体小，近侧手臂在躯干前，近侧腿在远侧腿前、裙摆或衣摆后。
+- 裙子（或下摆）单独一张，裙子里面的暗色内侧也画上：抬腿时会露出来。
+- hints 里要有一张“去掉近侧的手臂，露出身体侧面和腋下”的；有刘海时照常要一张去掉刘海的。
+- parts 里写清：每条腿分大腿、小腿（连袜子）、脚三件；每条手臂分上臂、前臂（连袖口）、手三件；裙子按前、后分片。
+- story 是侧面的待机：站在原地呼吸、眨眼、看看前后，重心可以轻轻前后换一下，脚不离开地面，最后一拍回到开头。走、跑、跳之后另外加，这里不要写。"""
+
+
+def make_plan(image: str, wish: str = "", model: Optional[LanguageModel] = None, view: str = "front") -> dict:
+    """image 是 data URL。wish 是用户对动作的要求。view 为 side 时是横版游戏用的正侧面角色。"""
+    side = view == "side"
+    system = SYSTEM % {
+        "view": "朝右的正侧面" if side else "正面或四分之三侧面",
+        "eyes": "看得见的那一只眼睛完全空白、纯白色" if side else "两只完全空白的纯白色眼睛",
+    }
+    example = EXAMPLE
+    if side:
+        system += "\n\n" + SIDE_NOTE
+        # 正面示例的成对拆腿和双眼会误导侧面拆层，保留相同的 JSON 结构。
+        example = {
+            **EXAMPLE,
+            "images": [{**EXAMPLE["images"][-1], "draw": "完整的侧脸和近侧耳朵，看得见的那一只眼睛完全空白、纯白色"}],
+            "hints": [{"id": "no_arm", "title": "去掉近侧的手臂", "ask": "只去掉近侧的手臂，露出身体侧面和腋下，其余不变"}],
+            "expressions": [{"id": "closed", "title": "自然闭眼", "ask": "只改可见的那只眼睛，闭合成一条睫毛弧线"}],
+            "poses": [], "parts": ["近侧的腿分大腿、小腿和脚"], "story": EXAMPLE["story"][:1],
+        }
+    ask = f"输出格式示例（另一个角色，内容有删节）：\n{json.dumps(example, ensure_ascii=False)}\n\n请为附图里的角色写一份完整的清单。"
     if wish.strip():
         ask += f"\n\n用户对待机动作的要求，story、expressions 和 poses 要照着来：{wish.strip()[:600]}"
     model = model or LanguageModel()
     last: Optional[Exception] = None
     for _ in range(2):
         try:
-            return parse_reply(model.complete(ask, system=SYSTEM, images=[image], timeout=REPLY_SECONDS, reasoning_effort="low"))
+            return parse_reply(model.complete(ask, system=system, images=[image], timeout=REPLY_SECONDS, reasoning_effort="low"))
         except PlanError as error:
             last = error
     raise last or PlanError("没有列出清单")
@@ -189,3 +217,126 @@ def make_plan(image: str, wish: str = "", model: Optional[LanguageModel] = None)
 
 def describe(items: Iterable[dict]) -> str:
     return "、".join(item["title"] for item in items)
+
+
+# ------------------------------------------------------------------ 给做好的角色加一个动作
+ACTION_SYSTEM = """你是资深 2D 角色动画师，做过很多 Live2D 级别的角色动作。这个角色已经做好了：原画剪成了几十个部件，绑好了骨架和弹簧，有一段待机。现在要给它加一个新动作，你负责第一步：看图写分镜。
+
+后面的流程是：画图模型照你的单子画几张只改一处的姿势图或表情图（和原图逐像素对齐），用户看过以后，动画师用现有的部件、骨架和滑块排出这个动作；姿势图里的手和手臂会剪成新的部件，在动作里换上去。部件和骨架不会重做，所以动作要在现有的滑块范围附近演得出来。
+
+只输出一个 JSON 对象，不要代码块标记，不要解释。左右一律按画面说，不按角色自己的左右手。全部用简体中文，id 用小写英文。
+
+字段：
+- suitable：能不能做。动作要在%(view)s就能演：不需要转身、走出画面、躺倒在地、换衣服。做不了时为 false，problems 里说为什么、可以怎么改。
+- problems：给用户看的提醒，没有就是空数组。例如“原图双手抱胸，出拳前要先把手放下来，会慢一点”。
+- name：动作名，2～6 个字，例如“挥剑攻击”。
+- id：动作编号，小写英文，游戏代码里用，例如 attack、hit、victory、cast、down、nod、shake。
+- loop：只播一遍的动作（攻击、受击、施法、倒下、胜利、点头、摇头）写 false；会一直重复的（走路、蓄力的循环）写 true。
+- seconds：总长，秒。参考：攻击 0.8～1.4，受击 0.5～0.9，施法 1.5～2.5，胜利 1.5～3，倒下 1～1.8，点头摇头 0.8～1.5。
+- story：分镜，3～7 拍，每拍 {"time": "0～0.2 秒", "text": "……"}。战斗动作要清楚有力：预备（往反方向收一下）→ 出手（2～4 帧到位）→ 停住（命中那一刻）→ 余势和回收。写清楚眼睛、头、身体、手臂、头发和衣服谁先谁后、往哪边、动多大。不循环的动作最后一拍回到起始姿势附近，游戏会接着播待机；倒下这类可以停在结束的样子。
+- events：游戏要用的时刻，[{"time": 0.36, "name": "hit"}]，time 是秒。攻击写命中的那一刻 hit，施法写放出法术的那一刻 cast，脚落地写 step；没有就是空数组。
+- poses：动作姿势图，0～2 张。手或手臂要摆出原图没有的样子时（握拳出拳、举剑、举手欢呼、捂住伤口），每个手势一张；只靠转头、弯腰、表情就能演的给空数组。
+- expressions：表情图，0～2 张。动作要的表情在原图的五官上做不出来时才要（例如咬牙怒吼、痛得紧闭双眼张大嘴）；眨眼、闭眼、微笑、皱眉现成的滑块就能做，不要画。
+
+poses 每项：{"id", "title", "ask"}，画的是动作最用力的那一刻。ask 写“只改画面左边（或右边）的那条手臂和手：……”，写清楚肘怎么弯、手停在哪里、手指什么样子、挡在什么前面、手里的东西怎么拿；接着写“原来那条手臂不要再画，露出它后面的……”；最后写明头的位置和角度、脸、头发、身体、另一条手臂和腿都不动。两条手臂都要变时写两张，一张只改一条。手指要自然，和动作的力气相配。
+expressions 每项：{"id", "title", "ask"}，ask 写“只改这个角色的脸：……”，最后写明头的位置和角度、头发、身体都不动。"""
+
+ACTION_EXAMPLE = {
+    "suitable": True, "problems": [], "name": "挥拳攻击", "id": "attack", "loop": False, "seconds": 1.1,
+    "story": [
+        {"time": "0～0.25 秒", "text": "预备：眼睛先眯起来盯住前方，头微微低下，身体往画面左边收、重心下沉，右手握拳往后拉"},
+        {"time": "0.25～0.38 秒", "text": "出拳：胯和胸先往画面右边转，右臂 3 帧内向前伸直，头跟着前探，后脑的头发和裙摆被甩在后面"},
+        {"time": "0.38～0.6 秒", "text": "停住：拳头停在最远处，身体前倾，头发和衣角继续往前甩，再弹回来"},
+        {"time": "0.6～1.1 秒", "text": "收回：手臂慢慢收回垂下，身体回正，表情放松，回到待机开头的样子"},
+    ],
+    "events": [{"time": 0.38, "name": "hit"}],
+    "poses": [{"id": "punch", "title": "向前出拳", "ask": "只改画面右边的那条手臂和手：手臂向画面右前方伸直，肘几乎不弯，手握成拳，拳面朝前，大拇指压在食指和中指上，袖口和手腕都在；拳头停在胸口的高度，挡在身体的前面。原来垂着的那条手臂不要再画，露出它后面的上衣侧面和裙子。头的位置和角度、脸、头发、身体、画面左边的手臂和腿都不动"}],
+    "expressions": [],
+}
+ACTION_SECONDS = (0.3, 20.0)
+MAX_ACTION_EXTRAS = 3
+
+
+def action_rig(document: dict) -> str:
+    """给写分镜的人看的角色现状：滑块和范围、已有的动作。太长时截断。"""
+    character = document.get("character") or {}
+    lines = []
+    for name, control in (character.get("controls") or {}).items():
+        fields = control.get("fields") or []
+        if control.get("dynamicOnly") or not fields:
+            continue
+        unit = lambda field: "" if field.get("unit") in (None, "比例") else field["unit"]
+        ranges = "、".join(f"{field.get('label') or index}{field.get('min')}～{field.get('max')}{unit(field)}" for index, field in enumerate(fields))
+        lines.append(f"- {name}「{control.get('label') or name}」：{ranges}")
+    actions = [f"{action.get('label') or action.get('id')}（{action.get('frames', 0) / max(1, action.get('fps') or 24):.1f} 秒，{'循环' if action.get('loop') is not False else '播一遍'}）" for action in document.get("actions") or []]
+    text = "现在的滑块（通道编号「名字」：范围）：\n" + "\n".join(lines[:90]) + "\n\n已有的动作：" + ("、".join(actions) or "没有")
+    return text[:6000]
+
+
+def normalize_action_plan(data: Any, draft: bool = False) -> dict:
+    """整理动作的分镜，大模型写的和用户改过的都走这里。images、hints 留空，和清单的结构一致，画图那一步照常能用。"""
+    if not isinstance(data, dict):
+        raise PlanError("分镜格式不对")
+    taken: set[str] = set()
+
+    def extras(key: str, fallback: str) -> list[dict]:
+        result = []
+        for value in (data.get(key) or [])[:MAX_ACTION_EXTRAS] if isinstance(data.get(key), list) else []:
+            ask, title = (_text(value.get("ask"), 500), _text(value.get("title"), 30)) if isinstance(value, dict) else ("", "")
+            if (ask and title) or (draft and isinstance(value, dict)):
+                result.append({"id": _identifier(value.get("id"), taken, fallback), "title": title, "ask": ask, "use": value.get("use") is not False})
+        return result
+
+    number = lambda value, low, high, fallback: min(high, max(low, float(value))) if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else fallback
+    seconds = round(number(data.get("seconds"), *ACTION_SECONDS, 1.2), 2)
+    events = []
+    for value in data.get("events") or [] if isinstance(data.get("events"), list) else []:
+        name = _text(value.get("name"), 40) if isinstance(value, dict) else ""
+        if name and len(events) < 12:
+            events.append({"time": round(number(value.get("time"), 0, seconds, 0), 2), "name": name})
+    action_id = re.sub(r"[^a-z0-9_-]+", "_", str(data.get("id") or "").lower()).strip("_-")[:40]
+    story = [{"time": _text(beat.get("time"), 24), "text": _text(beat.get("text"), 400)} for beat in data.get("story") or [] if isinstance(beat, dict) and (draft or _text(beat.get("text"), 400))][:10]
+    return {
+        "suitable": data.get("suitable") is not False, "problems": _texts(data.get("problems") or [], 160, 8), "name": _text(data.get("name"), 20),
+        "id": action_id if re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", action_id) else "action", "loop": data.get("loop") is True, "seconds": seconds,
+        "story": story, "events": events, "images": [], "hints": [], "expressions": extras("expressions", "expression"), "poses": extras("poses", "pose"),
+    }
+
+
+def parse_action_reply(text: str) -> dict:
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise PlanError("没有写出分镜，请再试一次")
+    try:
+        plan = normalize_action_plan(json.loads(text[start:end + 1]))
+    except (ValueError, RecursionError) as error:
+        raise PlanError("分镜没有写完整，请再试一次") from error
+    if not plan["story"]:
+        raise PlanError("分镜是空的，请再试一次")
+    return plan
+
+
+# 横版游戏用的侧面角色：走、跑是原地循环，跳的高度由游戏给
+SIDE_ACTION_NOTE = """这个角色是横版游戏用的正侧面角色，朝画面右边。游戏负责左右移动、转身（水平翻转）和跳起的高度，动作都在原地做：
+- 侧面演、原地走跑跳都算能做，suitable 不因为这个写 false。
+- 走、跑：loop 写 true，原地循环，身体不往前走。一圈两步，左右脚交替：支撑脚踩在地上匀速往后挪，另一只脚抬起来往前迈。seconds：走 0.9～1.1，跑 0.55～0.7。分镜写清接触、下沉、过渡、腾起（跑才有两脚离地）几个阶段，手臂和同侧的腿反向摆（近侧腿前迈时近侧臂向后、远侧臂向前）；跑的时候身体前倾、弯肘。
+- 跳：loop 写 false，下蹲蓄力 → 蹬地 → 空中收腿 → 落地缓冲 → 站回原样。events 写 takeoff（脚蹬离地面那一刻）和 land（脚碰到地面那一刻），两个之间留 0.4～0.6 秒，游戏在这段时间里把角色抬起来再落下，所以身体本身不要整体升高。
+- 肢体按离镜头的远近说“近侧”“远侧”，不说左右。
+- 腿和手臂都能弯，一般不需要姿势图。"""
+
+
+def make_action_plan(image: str, rig: str, wish: str, model: Optional[LanguageModel] = None, side: bool = False) -> dict:
+    """image 是原图的 data URL，rig 是 action_rig() 写的角色现状，wish 是用户想要的动作。side 为 True 时是横版游戏的侧面角色。"""
+    system = ACTION_SYSTEM % {"view": "正侧面" if side else "正面或四分之三侧面"}
+    if side:
+        system += "\n\n" + SIDE_ACTION_NOTE
+    ask = (f"输出格式示例（另一个角色）：\n{json.dumps(ACTION_EXAMPLE, ensure_ascii=False)}\n\n{rig}\n\n"
+           + f"用户想要的动作：{wish.strip()[:600] or '一个符合角色性格的攻击动作'}\n\n请看附图里的角色，写这个动作的分镜。")
+    model = model or LanguageModel()
+    last: Optional[Exception] = None
+    for _ in range(2):
+        try:
+            return parse_action_reply(model.complete(ask, system=system, images=[image], timeout=REPLY_SECONDS, reasoning_effort="low"))
+        except PlanError as error:
+            last = error
+    raise last or PlanError("没有写出分镜")

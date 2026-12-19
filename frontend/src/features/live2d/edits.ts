@@ -1,5 +1,5 @@
 /** 对工程数据的修改。都返回新对象，没变的部分沿用原来的引用，引擎据此判断要不要重建网格。 */
-import type { Action, Chain, Character, Part, Point, StudioDocument } from './types';
+import type { Action, Chain, Character, Part, Point, StudioDocument, Values } from './types';
 
 export function updateParts(document: StudioDocument, ids: Iterable<string>, change: (part: Part) => Part): StudioDocument {
   const wanted = new Set(ids);
@@ -122,6 +122,45 @@ export const moveChainPoint = (document: StudioDocument, id: string, index: numb
     return { ...chain, line: chain.line.map((point, position) => position === index ? spot : point) };
   });
 
+// ---------------------------------------------------------------- 滑块范围
+/** 改一个滑块的范围，数值收到三位小数。最小值不小于最大值或没有变化时原样返回。引擎不读范围，画面不变。 */
+export function setControlRange(document: StudioDocument, channel: string, index: number, min: number, max: number): StudioDocument {
+  const control = document.character.controls[channel], field = control?.fields[index];
+  const low = Math.round(min * 1e3) / 1e3, high = Math.round(max * 1e3) / 1e3;
+  if (!field || !Number.isFinite(low) || !Number.isFinite(high) || low >= high || (field.min === low && field.max === high)) return document;
+  const fields = control.fields.map((item, position) => position === index ? { ...item, min: low, max: high } : item);
+  return { ...document, character: { ...document.character, controls: { ...document.character.controls, [channel]: { ...control, fields } } } };
+}
+
+// ---------------------------------------------------------------- 表情预设
+const EXPRESSION_ID = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
+
+/** 没被占用的表情编号：face1、face2…… */
+export function freeExpressionId(character: Character): string {
+  let index = 1;
+  while (character.expressions?.[`face${index}`]) index += 1;
+  return `face${index}`;
+}
+
+/** 存一个表情（同编号覆盖）。只留角色里有的通道，数值收到三位小数；编号不合法或没有通道时原样返回。 */
+export function saveExpression(document: StudioDocument, id: string, label: string, values: Values): StudioDocument {
+  const controls = document.character.controls, name = label.trim().slice(0, 30);
+  const kept = Object.fromEntries(Object.entries(values).filter(([channel]) => controls[channel])
+    .map(([channel, list]) => [channel, controls[channel].fields.map((_, index) => Math.round((list[index] ?? 0) * 1e3) / 1e3)]));
+  if (!EXPRESSION_ID.test(id) || !name || !Object.keys(kept).length) return document;
+  return { ...document, character: { ...document.character, expressions: { ...document.character.expressions, [id]: { label: name, values: kept } } } };
+}
+
+export function removeExpression(document: StudioDocument, id: string): StudioDocument {
+  const all = document.character.expressions;
+  if (!all?.[id]) return document;
+  const rest = { ...all };
+  delete rest[id];
+  const character: Character = { ...document.character, expressions: rest };
+  if (!Object.keys(rest).length) delete character.expressions;
+  return { ...document, character };
+}
+
 // ---------------------------------------------------------------- 动作
 export function updateAction(document: StudioDocument, id: string, change: (action: Action) => Action): StudioDocument {
   let touched = false;
@@ -142,6 +181,41 @@ export function duplicateAction(document: StudioDocument, id: string): StudioDoc
   while (taken.has(`${id.slice(0, 50)}-${index}`)) index += 1;
   const copy = { ...source, id: `${id.slice(0, 50)}-${index}`, label: `${source.label.slice(0, 34)} ${index}` };
   return { ...document, actions: [...document.actions, copy], active: copy.id };
+}
+
+/** 动作编号：游戏里 play(编号) 用，和服务器的规则一致。 */
+export const ACTION_ID = /^[A-Za-z0-9_-]{1,60}$/;
+
+/** 没被占用的动作编号：base 本身，或 base-2、base-3…… */
+export function freeActionId(document: StudioDocument, base: string): string {
+  const stem = (base.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'action').slice(0, 50), taken = new Set(document.actions.map(action => action.id));
+  if (!taken.has(stem)) return stem;
+  let index = 2;
+  while (taken.has(`${stem}-${index}`)) index += 1;
+  return `${stem}-${index}`;
+}
+
+/** 清空位移或关闭循环时取消步幅。正面角色和原本没有位移的待机不增加字段。 */
+export function setTravel(action: Action, travel: number | null): Action {
+  const distance = action.loop !== false && travel && travel > 0 ? Math.min(travel, 20000) : undefined;
+  if (distance === action.travel) return action;
+  const next = { ...action };
+  if (distance === undefined) delete next.travel;
+  else next.travel = distance;
+  return next;
+}
+
+/** 新建一个空动作（所有通道为 0，也就是原图的样子），并切换过去。 */
+export function addAction(document: StudioDocument, { id, label, fps, frames, loop, travel }: Pick<Action, 'id' | 'label' | 'fps' | 'frames' | 'loop' | 'travel'>): StudioDocument {
+  if (!ACTION_ID.test(id) || document.actions.some(action => action.id === id)) return document;
+  const action: Action = { id, label: label.trim().slice(0, 40) || id, fps, frames: Math.max(1, Math.round(frames)), loop, channels: {} };
+  return { ...document, actions: [...document.actions, setTravel(action, travel ?? null)], active: id };
+}
+
+/** 改动作编号。新编号不合规或已被占用时不改。 */
+export function setActionId(document: StudioDocument, id: string, next: string): StudioDocument {
+  if (id === next || !ACTION_ID.test(next) || document.actions.some(action => action.id === next) || !document.actions.some(action => action.id === id)) return document;
+  return { ...document, actions: document.actions.map(action => action.id === id ? { ...action, id: next } : action), active: document.active === id ? next : document.active };
 }
 
 export function removeAction(document: StudioDocument, id: string): StudioDocument {

@@ -101,6 +101,12 @@ export interface Handle {
   shift?: FieldRef[];
 }
 
+/** 表情预设：一组滑块的数值，游戏里 setExpression 时盖过动作里这几个通道。 */
+export interface ExpressionPreset {
+  label: string;
+  values: Values;
+}
+
 export interface Character {
   version?: number;
   name?: string;
@@ -118,11 +124,20 @@ export interface Character {
   groups?: PartGroup[];
   panels?: Panel[];
   handles?: Handle[];
+  /** 表情预设，按编号存；编辑器里把滑块存成表情，游戏里 setExpression(编号) */
+  expressions?: Record<string, ExpressionPreset>;
+  /** 侧面角色画的是朝哪边（横版游戏用）；正面、四分之三侧面的不写 */
+  facing?: 'right' | 'left';
 }
 
 /** 关键帧表，每行 [帧, 分量 1, 分量 2, …]。 */
 export type KeyRows = number[][];
 export type Channel = KeyRows | { waves: number[][][] };
+
+/** 关键帧的缓动：in 缓入（到这一帧时慢下来），out 缓出（从这一帧慢慢起步），both 两头都缓。 */
+export type EaseMode = 'in' | 'out' | 'both';
+/** 动作事件：[帧号, 名字]，游戏运行时播到那一帧发出 event。 */
+export type ActionEvent = [number, string];
 
 export interface Action {
   id: string;
@@ -131,6 +146,11 @@ export interface Action {
   frames: number;
   loop: boolean;
   channels: Record<string, Channel>;
+  /** 每个通道里标了缓动的关键帧：[[帧号, 缓动], …]。没写的照常平滑。 */
+  ease?: Record<string, [number, EaseMode][]>;
+  /** 走、跑这类原地循环：一圈下来往前走了多少像素（角色坐标）。游戏按 travel ÷ 时长 移动角色，支撑脚才不打滑 */
+  travel?: number;
+  events?: ActionEvent[];
   wind?: number[][];
   effects?: Record<string, unknown>[];
 }

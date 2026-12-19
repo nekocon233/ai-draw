@@ -22,7 +22,7 @@ EXAMPLE = DATA / "example"
 PYTHON = DATA / "venv"
 NODE_MODULES = DATA / "node_modules"
 CHROME = DATA / "chrome/chrome-headless-shell"
-KEEP_DAYS = 14
+KEEP_DAYS = 30  # 和后端留做好的任务一样久（server/live2d/jobs.py 的 DONE_DAYS），这段时间里都能让 AI 接着改
 
 COMFYUI = (os.environ.get("COMFYUI_URL") or "http://127.0.0.1:8188").rstrip("/")
 COMFYUI_OUTPUT = _path("COMFYUI_OUTPUT", "/opt/comfyui/storage-user/output")

@@ -23,6 +23,7 @@ import requests
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import action  # noqa: E402
 import agents  # noqa: E402
 import build  # noqa: E402
 import critic  # noqa: E402
@@ -564,6 +565,13 @@ class AgentTests(CodexCase):
             agents.run_codex(session, "任务书", [], 100)
         self.assertEqual(waited, [120.0])
 
+    def test_a_balance_drop_outside_the_run_is_not_counted(self):
+        # 2026-12-17 实际遇到的：额度用完后花了一些余额，接着账户里额度清零重算，余额同时变成 0
+        self.fake_codex("if (args[1] !== 'resume') { say({type:'thread.started',thread_id:'T1'}); limits(100, 900); await wait(2500); limits(100, 860); await wait(2500); limits(1, 0, 0); await wait(2500); limits(2, 0, 0) }")
+        session = self.session()
+        agents.run_codex(session, "任务书", [], 3000)
+        self.assertEqual(session.run.credits, 40.0)
+
     def test_the_live_quota_is_read_without_running_a_model(self):
         (settings.CODEX_HOME / "auth.json").write_text("{}", encoding="utf-8")
         # 回答的样子是 2026-12-14 用 Codex 0.177.3 真查到的
@@ -599,6 +607,19 @@ process.stdin.on('data', (data) => {
         with patch.object(agents, "wait_for_quota", lambda *_: self.fail("额度已经重置，不该再等")):
             agents.run_codex(session, "任务书", [], 0)
         self.assertEqual((session.run.window, session.run.week, session.run.credits), (20, 6, 0))  # 5 小时额度中途恢复过，只累计涨的
+
+    def test_a_reading_without_percentages_is_not_taken_as_zero(self):
+        quota = agents.Quota()
+        self.assertTrue(quota.read(json.dumps({"payload": {"rate_limits": {"primary": {"used_percent": 57, "resets_at": 4102444800}, "secondary": {"used_percent": 19, "resets_at": 4102444800}, "credits": {"balance": "0"}}}})))
+        self.assertTrue(quota.read(json.dumps({"payload": {"rate_limits": {"primary": None, "secondary": {}, "credits": {"balance": "0"}}}})))  # 等额度时的空读数
+        self.assertEqual((quota.used, quota.week, quota.balance), (57, 19, 0))
+        # 一轮里夹着这样一行，后面的读数只累计真正涨的部分（2026-12-18 胜利那次记成了 30 点，实际 11 点）
+        self.old_record()
+        self.fake_codex("say({type:'thread.started',thread_id:'T1'}); limits(10, 0, 12); await wait(1300); fs.appendFileSync(%s + '/sessions/2026/01/01/rollout-T1.jsonl', JSON.stringify({ payload: { rate_limits: { primary: null, secondary: null, credits: { balance: '0' } } } }) + '\\n'); await wait(1300); limits(20, 0, 19); await wait(1300)" % json.dumps(str(settings.CODEX_HOME)))
+        session = self.session()
+        with patch.object(agents, "wait_for_quota", lambda *_: None):
+            agents.run_codex(session, "任务书", [], 0)
+        self.assertEqual((session.run.window, session.run.week), (10, 7))
 
     def test_waiting_ends_as_soon_as_the_quota_is_back(self):
         self.patch(agents, "live_quota", lambda: agents.Quota(week=3, at=1))
@@ -820,15 +841,22 @@ class AskTests(CodexCase):
         return run, agents.ask(task, run, task.folder / "ask", "看图", [picture], self.SHAPE)
 
     def test_a_question_is_asked_apart_and_paid_from_the_same_account(self):
-        quotas = [agents.Quota(used=10, week=5, balance=900, at=1), agents.Quota(used=12, week=6, balance=898.5, at=2)]
+        quotas = [agents.Quota(used=98, week=5, balance=900, at=1), agents.Quota(used=100, week=6, balance=898.5, at=2)]  # 问到一半额度用完，开始花余额
         self.patch(agents, "live_quota", lambda: quotas.pop(0))
         self.fake_codex(self.ANSWER)
-        run, reply = self.ask()
+        run, reply = self.ask(credits=100)
         self.assertEqual((reply, run.window, run.week, run.credits), ({"flaws": []}, 2, 1, 1.5))
         call = self.sent()[0]
         self.assertIn("--ephemeral", call["args"])
         self.assertNotIn("resume", call["args"])
         self.assertEqual((call["prompt"], len([value for value in call["args"] if value == "-i"])), ("看图", 1))
+
+    def test_a_balance_drop_while_the_quota_lasts_is_not_paid_by_the_question(self):
+        quotas = [agents.Quota(used=100, week=77, balance=25125.3, at=1), agents.Quota(used=1, week=0, balance=0, at=2)]  # 账户里额度清零重算，余额同时变成 0
+        self.patch(agents, "live_quota", lambda: quotas.pop(0))
+        self.fake_codex(self.ANSWER)
+        run, _ = self.ask(credits=500)
+        self.assertEqual(run.credits, 0)
 
     def test_no_answer_is_asked_again_and_then_given_up(self):
         self.patch(agents, "reachable", lambda host: True)
@@ -896,6 +924,13 @@ class CriticTests(unittest.TestCase):
         self.assertEqual(set(regions), {"头部", "身体"})
         self.assertLessEqual(max(self.show.plate(1.0, regions["头部"], "1.0").size), critic.SIDE)
 
+    def test_the_profile_check_includes_both_shoes_at_the_exact_sample_rate(self):
+        show = critic.Show(self.folder / "frames", self.folder / "ref.png", [-20, -20, 280, 360], 1.9, [60, 40, 180, 160], side=True)
+        self.assertAlmostEqual(show.fps, 48 / 1.9)
+        regions = show.regions([0, 1])
+        self.assertLess(regions["腿和鞋"][1], regions["身体"][3])
+        self.assertGreater(regions["腿和鞋"][3], regions["身体"][3])
+
     def test_flaws_are_checked_again_up_close(self):
         asked = []
         found = [
@@ -939,6 +974,76 @@ class CheckTests(unittest.TestCase):
         self.check = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.check)
 
+    def test_loop_sampling_compares_the_exact_end_of_the_action(self):
+        for seconds, target in ((15 / 24, 60), (8 / 30, 24), (10, 60), (1 / 60, 24)):
+            fps = self.check.sample_rate(seconds, target)
+            intervals = round(seconds * fps)
+            self.assertGreater(intervals, 0)
+            self.assertAlmostEqual(intervals / fps, seconds)
+        self.assertEqual(self.check.sample_rate(10, 60), 60)
+
+    def test_slider_ranges_below_the_targets_are_named(self):
+        field = lambda low, high: {"label": "x", "min": low, "max": high, "unit": "°"}
+        wide = {"faceX": {"fields": [field(-20, 20)]}, "faceY": {"fields": [field(-15, 15)]}, "faceZ": {"fields": [field(-15, 15)]},
+                "armL": {"fields": [field(-30, 60), field(-45, 5), field(-30, 30)]}, "armR": {"fields": [field(-60, 30), field(-5, 45), field(-30, 30)]}}
+        self.assertEqual(self.check.short_ranges(wide), ([], True))
+        narrow = {**wide, "faceX": {"fields": [field(-12, 12)]}, "armR": {"fields": [field(-8, 5), field(-9, 12), field(-11, 11)]}}
+        self.assertEqual(self.check.short_ranges(narrow), (["脸朝左右 -12～12°", "右臂肩角 -8～5°", "右臂肘角 -9～12°", "右臂腕角 -11～11°"], True))
+        self.assertEqual(self.check.short_ranges({"faceX": wide["faceX"]}), ([], False))  # 没有的通道不查，手臂另外提醒
+        self.check.facts.clear()
+        self.check.check_ranges({"controls": narrow})
+        self.assertEqual((self.check.facts[0]["id"], self.check.facts[0]["level"]), ("range", "bad"))
+
+    def test_side_characters_are_checked_against_leg_length(self):
+        field = lambda low, high, unit="°": {"label": "x", "min": low, "max": high, "unit": unit}
+        arm = {"fields": [field(-45, 60), field(-5, 90), field(-30, 30)]}
+        foot = {"fields": [field(-95, 95, "px"), field(0, 95, "px"), field(-30, 30)]}
+        leg = {"kind": "ik", "at": [100, 200], "hinge": [104, 300], "to": [100, 400], "id": "thighN", "second": "shinN", "end": "footN", "parent": "hip"}
+        wide = {"facing": "right", "bones": [leg, {**leg, "id": "thighF", "second": "shinF", "end": "footF"}], "controls": {"faceY": {"fields": [field(-15, 15)]}, "faceX": {"fields": [field(-8, 8)]},
+                                                               "armN": arm, "armF": arm, "footN": foot, "footF": foot, "hip": {"fields": [field(-10, 10, "px"), field(-40, 40, "px")]}}}
+        self.assertAlmostEqual(self.check.leg_length(wide), 200.16, places=1)
+        self.assertEqual(self.check.short_side_ranges(wide), [])
+        self.assertIn("独立", " ".join(self.check.short_side_ranges({**wide, "bones": [leg]})))
+        self.assertIn("膝盖", " ".join(self.check.short_side_ranges({**wide, "bones": [{**leg, "hinge": [100, 300]}]})))
+        self.assertIn("胯纵移", " ".join(self.check.short_side_ranges({**wide, "controls": {**wide["controls"], "hip": None}})))
+        self.assertIn("下蹲", " ".join(self.check.short_side_ranges({**wide, "controls": {**wide["controls"], "hip": {"fields": [field(-10, 10), field(-40, 0)]}}})))
+        narrow = {**wide, "facing": None, "controls": {**wide["controls"], "footN": {"fields": [field(-40, 95, "px"), field(0, 95, "px"), field(-30, 30)]}}}
+        found = " | ".join(self.check.short_side_ranges(narrow))
+        self.assertIn("没写 facing", found)
+        self.assertIn("近侧脚前后 -40～95 像素，腿长 200，要到 -90～90", found)
+        self.assertIn("腿没有用 ik", " ".join(self.check.short_side_ranges({**wide, "bones": []})))
+        self.check.facts.clear()
+        self.check.check_ranges(narrow, "side")
+        self.assertEqual((self.check.facts[0]["label"], self.check.facts[0]["level"]), ("滑块范围（侧面）", "bad"))
+
+    def test_a_planted_foot_must_slide_back_at_the_travel_speed(self):
+        # 两只鞋在不同的高度着地，远侧脚打滑也要查出来。跑步时每帧可以移动超过 25 像素。
+        leg = {"kind": "ik", "parent": "hip", "at": [100, 100], "hinge": [102, 150], "to": [100, 200]}
+        rig = {"facing": "right", "bones": [{**leg, "end": key} for key in ("near", "far")],
+               "parts": [{"id": key, "bind": key, "rect": [0, 0, 15, 8]} for key in ("near", "far")]}
+        def frames(near, far):
+            return [{"near": [200 - near * i, 180 if i < 12 else 130],
+                     "far": [200 - far * i, 125 if i < 12 else 160]} for i in range(24)]
+        self.assertEqual(self.check.contact_speeds(frames(2, 3), "far", 24), [-72] * 11)
+        for near, far, travel, facing, level in ((2, 2, 48, "right", "ok"), (2, 0, 48, "right", "bad"),
+                                                (2, 2.5, 48, "right", "look"), (-30, -30, 720, "left", "ok"),
+                                                (2, 2, None, "right", "bad")):
+            self.check.facts.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.check.check_slide({**rig, "facing": facing}, frames(near, far), 24, 1.0, travel)
+            self.assertEqual(self.check.facts[0]["level"], level, self.check.facts[0])
+        self.assertEqual(self.check.facts[0]["value"], "没写 travel")
+
+    def test_side_jump_has_one_ordered_pair_of_flight_events(self):
+        valid = {"frames": 24, "fps": 24, "loop": False, "events": [[6, "takeoff"], [18, "land"]]}
+        for change, level in (({}, "ok"), ({"loop": True}, "bad"), ({"events": []}, "bad"),
+                              ({"events": [[6, "land"], [18, "takeoff"]]}, "bad"),
+                              ({"events": [[6, "takeoff"], [17, "land"], [18, "land"]]}, "bad"), ({"fps": 48}, "look")):
+            self.check.facts.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.check.check_jump({**valid, **change})
+            self.assertEqual(self.check.facts[0]["level"], level, self.check.facts[0])
+
     def test_an_edge_without_ink_is_found_but_effects_are_not(self):
         picture_of = lambda paint: (lambda image: (paint(ImageDraw.Draw(image)), np.asarray(image).astype(np.float32))[1])(Image.new("RGBA", (200, 200)))
         closed = lambda draw: draw.rectangle([40, 40, 160, 160], fill=RED, outline=INK, width=5)
@@ -971,7 +1076,9 @@ class CheckTests(unittest.TestCase):
                 self.assertTrue(abs(spot["x"] - x) <= 3 and abs(spot["y"] - y) <= 15, spot)
 
 
-class BuildTests(Case):
+class BuildCase(Case):
+    """制作的测试共用：预览、验收和挑毛病换成假的。"""
+
     def setUp(self):
         super().setUp()
         self.patch(build, "KIT", self.root / "kit")
@@ -983,7 +1090,7 @@ class BuildTests(Case):
         self.patch(build, "look_for_flaws", self.look)
         self.patch(critic, "sheets", self.sheets)
 
-    def look(self, task, run, out, report, face):
+    def look(self, task, run, out, report, face, target=None):
         found = self.looks.pop(0) if self.looks else []
         if isinstance(found, Exception):
             raise found
@@ -1032,6 +1139,9 @@ class BuildTests(Case):
         (out / "character.json").write_text(json.dumps(character, ensure_ascii=False), encoding="utf-8")
         (out / "actions/idle.json").write_text(json.dumps({"label": "待机", "fps": 24, "frames": 24, "loop": True, "channels": {"breath": [[0, 0], [12, 1], [24, 0]]}}), encoding="utf-8")
 
+
+
+class BuildTests(BuildCase):
     def test_names_written_by_the_agent_cannot_become_markup(self):
         sys.path.insert(0, str(build.KIT))
         self.addCleanup(sys.path.remove, str(build.KIT))
@@ -1063,6 +1173,24 @@ class BuildTests(Case):
         self.assertTrue(all(path.is_file() for path in [*pictures, workdir / "inputs/closed.png", workdir / "kit/engine.js", workdir / "kit/schema.py"]))
         left, top, right, bottom = map(int, build.face_box([({"face": True}, images.cut_out(picture(head), SIZE))], SIZE).split(","))
         self.assertTrue(left < 60 < 180 < right and top < 40 < 160 < bottom)
+
+    def test_restarting_with_a_different_view_changes_the_brief(self):
+        backend = FakeBackend()
+        task = self.task(backend, layers=self.layers(backend), options={"agent": "astra"})
+        workdir, _, _ = build.prepare(task)
+        front = (workdir / "stamp.txt").read_text()
+        self.assertNotIn("footN", (workdir / "BRIEF.md").read_text())
+        task.job["options"]["view"] = "front"
+        build.prepare(task)
+        self.assertEqual(front, (workdir / "stamp.txt").read_text())
+        task.job["options"]["view"] = "side"
+        build.prepare(task)
+        self.assertNotEqual(front, (workdir / "stamp.txt").read_text())
+        text = (workdir / "BRIEF.md").read_text()
+        for word in ("--view side", "footN", "footF", "armN", "armF"):
+            self.assertIn(word, text)
+        for word in ("<!--side-->", "<!--front-->", "armL", "armR"):
+            self.assertNotIn(word, text)
 
     def test_a_good_result_is_checked_and_delivered(self):
         backend = FakeBackend()
@@ -1259,11 +1387,11 @@ class BuildTests(Case):
         self.flawed(("耳朵重影",))
         checks, plain = [], build.check
 
-        def check(task, out, face):
+        def check(task, out, face, target=build.WHOLE):
             checks.append(out)
             if len(checks) == 2:
                 raise RuntimeError("浏览器没有起来")
-            return plain(task, out, face)
+            return plain(task, out, face, target)
 
         with patch.object(build, "check", check):
             prompts, shade = self.polished(backend)
@@ -1325,6 +1453,66 @@ class BuildTests(Case):
             build.run(task)
         self.assertIsNone(backend.delivered)
         self.assertIn("请重新制作", backend.released["error"])
+
+    def finished(self, backend, layers) -> Path:
+        """先完整做一版，再写下 Codex 记录里的对话编号，和真的做完一样。"""
+        with patch.object(agents, "run_codex", lambda session, prompt, pictures, allowance: (setattr(session.run, "thread", "T1"), self.make_character(session.workdir / "out"))):
+            build.run(self.task(backend, layers=layers, options={"mode": "mixed", "agent": "astra"}))  # 后端存的选项里总有 agent
+        events = settings.JOBS / "l2j_test/agent/events.jsonl"
+        events.parent.mkdir(parents=True, exist_ok=True)
+        events.write_text('{"type":"thread.started","thread_id":"T0"}\n{"type":"item.completed"}\n{"type":"thread.started","thread_id":"T1"}\n', encoding="utf-8")
+        backend.delivered = backend.released = None
+        return settings.JOBS / "l2j_test/build"
+
+    def test_a_revise_request_from_the_page_goes_on_in_the_same_conversation(self):
+        backend = FakeBackend()
+        layers = self.layers(backend)
+        self.finished(backend, layers)
+        revise = {"id": "r1", "prompt": "把转头放到 ±20°", "minutes": 54, "stalled": 3, "credits": 182.4}
+        seen = []
+
+        def run_codex(session, prompt, pictures, allowance):
+            seen.append((session.run.thread, prompt, pictures, allowance, session.run.credits))
+            self.make_character(session.workdir / "out")
+            session.watch()
+            session.watch()
+
+        with patch.object(agents, "run_codex", run_codex):
+            build.run(self.task(backend, layers=layers, options={"mode": "mixed", "agent": "astra", "credits": 600, "revise": revise}))
+        self.assertEqual(seen, [("T1", "把转头放到 ±20°", [], 600.0, 182.4)])
+        self.assertEqual((backend.delivered["report"]["minutes"], backend.delivered["report"]["stalled"]), (54, 3))
+        self.assertFalse((settings.JOBS / "l2j_test/run.json").exists())
+
+    def test_a_revise_request_is_said_once_even_after_a_restart(self):
+        backend = FakeBackend()
+        layers = self.layers(backend)
+        self.finished(backend, layers)
+        task = self.task(backend, layers=layers, options={"mode": "mixed", "agent": "astra", "revise": {"id": "r1", "prompt": "改袖口", "minutes": 54}})
+        _, run, _ = build.prepare(task)
+        self.assertEqual((run.thread, run.prompt, run.revise, run.minutes, run.attempts), ("T1", "改袖口", "r1", 54.0, 1))
+        run.prompt, run.attempts = "", 2  # 已经说过，制作服务在半路重启了
+        run.save()
+        _, again, _ = build.prepare(task)
+        self.assertEqual((again.prompt, again.revise, again.attempts), ("", "r1", 2))
+        _, newer, _ = build.prepare(self.task(backend, layers=layers, options={"mode": "mixed", "agent": "astra", "revise": {"id": "r2", "prompt": "再改领口"}}))
+        self.assertEqual((newer.prompt, newer.revise, newer.thread), ("再改领口", "r2", "T1"))
+
+    def test_a_revise_request_never_starts_over(self):
+        backend = FakeBackend()
+        layers = self.layers(backend)
+        workdir = self.finished(backend, layers)
+        (workdir / "work/cut.py").write_text("print('剪件')", encoding="utf-8")
+        revise = {"mode": "mixed", "agent": "astra", "revise": {"id": "r1", "prompt": "改一下"}}
+        with patch.object(agents, "run_codex", lambda *args: self.fail("不该开始制作")):
+            changed = json.loads(json.dumps(layers))
+            changed["layers"][0]["label"] = "上衣"
+            build.run(self.task(backend, layers=changed, options=revise))
+            self.assertIn("接不上原来的对话", backend.released["error"])
+            (settings.JOBS / "l2j_test/agent/events.jsonl").write_text('{"type":"item.completed"}\n', encoding="utf-8")
+            build.run(self.task(backend, layers=layers, options=revise))
+            self.assertIn("找不到原来的对话", backend.released["error"])
+        self.assertTrue((workdir / "work/cut.py").exists())
+        self.assertIsNone(backend.delivered)
 
     def test_an_interrupted_run_is_picked_up_with_the_same_materials(self):
         backend = FakeBackend()
@@ -1516,3 +1704,167 @@ class ModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActionBackend(FakeBackend):
+    """工程放在“服务器”上的样子：一个小人，有待机。"""
+
+    def __init__(self, document):
+        super().__init__()
+        self.document, self.actioned = document, None
+        for part in document["character"]["parts"]:
+            data = io.BytesIO()
+            Image.new("RGBA", tuple(part["rect"][2:]), (200, 10, 10, 255)).save(data, format="PNG")
+            self.files[f"project/{part['texture']}"] = data.getvalue()
+
+    def project(self, project_id):
+        return {"project_id": project_id, "revision": 4, "base_url": "/uploads/live2d/1/job/project/", "document": json.loads(json.dumps(self.document))}
+
+    def deliver_action(self, job_id, package, report):
+        self.actioned = {"package": package, "report": report}
+        return "attack"
+
+
+class ActionTests(BuildCase):
+    """给做好的角色加一个动作：工作目录、任务书、只许新增的比对、交付的动作包。"""
+
+    def document(self):
+        out = self.root / "made"
+        self.make_character(out)
+        character = json.loads((out / "character.json").read_text(encoding="utf-8"))
+        character["parts"][0]["texture"] = "textures/body-0123456789.png"
+        character["source"] = {"width": 240, "height": 320}
+        character["panels"] = [{"id": "pose", "label": "姿势", "fields": [["breath", 0]]}]
+        idle = json.loads((out / "actions/idle.json").read_text(encoding="utf-8"))
+        return {"character": character, "actions": [{"id": "idle", **idle}], "active": "idle"}
+
+    def action_task(self, backend, **more):
+        plan = {"name": "挥拳攻击", "id": "attack", "loop": False, "seconds": 1.1, "story": [{"time": "0～0.3 秒", "text": "收拳蓄力"}, {"time": "0.3～0.4 秒", "text": "出拳"}],
+                "events": [{"time": 0.38, "name": "hit"}], "images": [], "hints": [], "expressions": [], "poses": [{"id": "punch", "title": "出拳", "ask": "只改画面右边的那条手臂和手：伸直握拳", "use": True}]}
+        data = io.BytesIO()
+        DRAWINGS["closed"]().save(data, format="PNG")
+        backend.files["extras/punch-1.png"] = data.getvalue()
+        layers = {"layers": [], "extras": [{"id": "punch", "kind": "pose", "title": "出拳", "file": "extras/punch-1.png", "check": {"ok": True, "why": ""}}]}
+        return self.task(backend, kind="action", project_id="l2d_x", name="挥拳攻击", plan=plan, layers=layers, options={"agent": "astra", "wish": "挥拳攻击", **more})
+
+    def attack(self, out, touch_old=False):
+        """AI 做的：新动作、一件拳头、一个换拳头的滑块，呼吸的范围放宽。touch_old 时还改了已有的部件。"""
+        character = json.loads((out / "character.json").read_text(encoding="utf-8"))
+        Image.new("RGBA", (8, 6), (10, 10, 10, 255)).save(out / "textures/fist.png")
+        if any(part["id"] == "fist" for part in character["parts"]):  # 接着上一轮改，已经加过了
+            character["parts"][0]["z"] = 3 if touch_old else character["parts"][0]["z"]
+            (out / "character.json").write_text(json.dumps(character, ensure_ascii=False), encoding="utf-8")
+            return
+        character["parts"].append({"id": "fist", "label": "拳头", "texture": "textures/fist.png", "rect": [150, 120, 8, 6], "z": 2, "bind": "hip", "mesh": [8, 6], "opacity": ["punchOn", .5, .51]})
+        character["controls"]["punchOn"] = {"label": "换拳头", "fields": [{"label": "换拳头", "min": 0, "max": 1, "unit": "比例", "default": 0}]}
+        character["controls"]["breath"]["fields"][0]["max"] = 1.5
+        character["panels"][0]["fields"].append(["punchOn", 0])
+        if touch_old:
+            character["parts"][0]["z"] = 3
+        (out / "character.json").write_text(json.dumps(character, ensure_ascii=False), encoding="utf-8")
+        (out / "actions/attack.json").write_text(json.dumps({"label": "挥拳攻击", "fps": 24, "frames": 26, "loop": False, "channels": {"punchOn": [[0, 0], [8, 1], [26, 0]]}, "events": [[9, "hit"]]}), encoding="utf-8")
+
+    def test_profile_cycles_can_start_mid_stride(self):
+        doc = self.document()
+        doc["character"]["facing"] = "right"
+        task = self.action_task(ActionBackend(doc), wish="走路")
+        task.job["plan"].update(name="走路", id="walk", loop=True, seconds=1)
+        workdir, *_ = action.prepare(task)
+        text = (workdir / "BRIEF.md").read_text(encoding="utf-8")
+        self.assertIn("第 0 帧可以是迈开腿的接触姿态", text)
+        self.assertIn("travel", text)
+        self.assertNotIn("所有通道是 0", text)
+        self.assertNotIn("正面战斗的动作", text)
+        self.assertNotIn("<!--", text)
+
+    def test_the_action_brief_and_folder_follow_the_project(self):
+        backend = ActionBackend(self.document())
+        task = self.action_task(backend)
+        workdir, run, pictures, target = action.prepare(task)
+        text = (workdir / "BRIEF.md").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"\{[a-z]+\}")
+        for piece in ("「小人」加一个动作「挥拳攻击」", "编号 `attack`", "只播一遍", "1.1 秒左右", "约 26 帧", "第 0.38 秒 `hit`", "`inputs/punch.png`：出拳。只改画面右边", "用户想要的是：挥拳攻击", "--action attack"):
+            self.assertIn(piece, text)
+        self.assertEqual((target.name, target.label, target.whole), ("attack", "挥拳攻击", False))
+        for path in ("out/character.json", "out/actions/idle.json", "out/textures/body-0123456789.png", "inputs/base/actions/idle.json", "inputs/ref.png", "inputs/punch.png", "kit/check.py"):
+            self.assertTrue((workdir / path).is_file(), path)
+        self.assertTrue((task.folder / "base/character.json").is_file())
+        self.assertEqual([path.name for path in pictures], ["ref.png", "punch.png"])
+        self.assertEqual(target.problems(workdir / "out"), ["还没有 actions/attack.json"])
+        # 编号被占用时换一个；再来一次用的还是这份材料
+        again = action.prepare(task)
+        self.assertEqual(again[3].name, "attack")
+        self.assertEqual(action.free_name("idle", {"idle"}), "idle-2")
+        left, top, right, bottom = map(int, action.face_box({"stage": [0, 0, 240, 320], "volumes": {"turn": {"center": [120, 80, 40, 40], "yaw": "faceX"}}}).split(","))
+        self.assertTrue(left < 80 < 160 < right and top < 40 < 120 < bottom)
+
+    def test_only_new_things_are_delivered_and_old_ones_must_stay(self):
+        backend = ActionBackend(self.document())
+        task = self.action_task(backend)
+        rounds = []
+
+        def run_codex(session, prompt, pictures, allowance):
+            rounds.append(prompt)
+            self.attack(session.workdir / "out", touch_old=len(rounds) == 1)
+            if len(rounds) == 2:
+                character = json.loads((session.workdir / "out/character.json").read_text(encoding="utf-8"))
+                character["parts"][0]["z"] = 1
+                (session.workdir / "out/character.json").write_text(json.dumps(character, ensure_ascii=False), encoding="utf-8")
+            session.run.thread, session.run.reply = "T1", "出拳做好了"
+
+        with patch.object(agents, "run_codex", run_codex):
+            action.run(task)
+        self.assertEqual(len(rounds), 2)
+        self.assertIn("已有的部件被改了或删了：body", rounds[1])
+        report = backend.actioned["report"]
+        self.assertEqual((report["summary"], report["effort"], set(report["images"])), ("出拳做好了", "max", set(build.PICTURES)))
+        with zipfile.ZipFile(io.BytesIO(backend.actioned["package"])) as archive:
+            self.assertEqual(sorted(archive.namelist()), ["action.json", "additions.json", "textures/fist.png"])
+            made, adds = json.loads(archive.read("action.json")), json.loads(archive.read("additions.json"))
+        self.assertEqual((made["id"], made["label"], made["events"]), ("attack", "挥拳攻击", [[9, "hit"]]))
+        self.assertEqual([part["id"] for part in adds["parts"]], ["fist"])
+        self.assertEqual(adds["controls"], {"punchOn": {"label": "换拳头", "fields": [{"label": "换拳头", "min": 0, "max": 1, "unit": "比例", "default": 0}]}, "breath": {"label": "呼吸", "fields": [{"min": 0, "max": 1.5}]}})
+        self.assertEqual(adds["panels"], [{"id": "pose", "label": "姿势", "fields": [["punchOn", 0]]}])
+        self.assertNotIn("bones", adds)
+        self.assertFalse((task.folder / "run.json").exists())
+
+    def test_changes_to_what_was_there_are_named(self):
+        base = self.document()
+        character, actions = base["character"], {"idle": {key: value for key, value in base["actions"][0].items() if key != "id"}}
+        out = self.root / "out"
+        self.make_character(out)
+        (out / "character.json").write_text(json.dumps(character, ensure_ascii=False), encoding="utf-8")
+        (out / "actions/idle.json").write_text(json.dumps(actions["idle"]), encoding="utf-8")
+        self.assertEqual(action.changes(character, actions, out), [])
+        broken = json.loads(json.dumps(character))
+        broken["controls"]["breath"]["fields"][0]["max"] = .5
+        broken["stage"] = [10, 10, 100, 100]
+        broken["bones"][0]["at"] = [0, 0]
+        (out / "character.json").write_text(json.dumps(broken, ensure_ascii=False), encoding="utf-8")
+        (out / "actions/idle.json").write_text(json.dumps({**actions["idle"], "frames": 48}), encoding="utf-8")
+        found = " | ".join(action.changes(character, actions, out))
+        for piece in ("已有的骨头被改了或删了：hip", "滑块 breath 的范围被收窄了", "stage 只能放大", "actions/idle.json 被改了"):
+            self.assertIn(piece, found)
+
+    def test_an_old_part_may_only_gain_a_switch_on_a_new_slider(self):
+        base = self.document()
+        character, actions = base["character"], {"idle": {key: value for key, value in base["actions"][0].items() if key != "id"}}
+        out = self.root / "out"
+        self.make_character(out)
+        (out / "actions/idle.json").write_text(json.dumps(actions["idle"]), encoding="utf-8")
+        field = {"label": "换身体", "min": 0, "max": 1, "unit": "比例", "default": 0}
+
+        def write(binding, new_control=True):
+            now = json.loads(json.dumps(character))
+            now["parts"][0]["opacity"] = binding
+            if new_control:
+                now["controls"]["swapBody"] = {"label": "换身体", "fields": [field]}
+            (out / "character.json").write_text(json.dumps(now, ensure_ascii=False), encoding="utf-8")
+            return now
+
+        now = write(["swapBody", .51, .5])
+        self.assertEqual(action.changes(character, actions, out), [])
+        self.assertEqual(action.additions_of(character, now)["patches"], [{"id": "body", "opacity": ["swapBody", .51, .5]}])
+        for binding, new_control in ((["swapBody", .5, .51], True), (["breath", .51, .5], False)):
+            write(binding, new_control)
+            self.assertIn("已有的部件被改了或删了：body", " ".join(action.changes(character, actions, out)))  # 静止时会被藏起来，或者用的是旧滑块

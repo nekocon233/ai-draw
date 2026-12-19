@@ -92,5 +92,51 @@ class AssetPackTests(unittest.TestCase):
         self.assertTrue(any("第 5 格是空的" in problem for problem in result["results"][0]["problems"]))
 
 
+class Live2DCheckTests(unittest.TestCase):
+    """Live2D Studio 角色：<key>.json、同名图集和缩略图，asset pack 里登记为 live2d。"""
+    setUp = AssetPackTests.setUp  # 借用同一套临时目录，不继承 AssetPackTests 的测试
+
+    def write_character(self, frames=None, thumb=True):
+        folder = self.root / "public/assets/live2d/mage"
+        folder.mkdir(parents=True)
+        data = {"format": "ai-draw-live2d", "default": "idle", "actions": {"idle": {}}, "character": {"parts": [{}, {}]},
+                "atlas": {"frames": frames or {"textures/a.png": [0, 0, 30, 40]}}}
+        (folder / "mage.json").write_text(json.dumps(data))
+        Image.new("RGBA", (64, 64)).save(folder / "mage.png")
+        if thumb:
+            Image.new("RGBA", (16, 16)).save(folder / "mage.thumb.png")
+        self.spec.parent.mkdir(parents=True, exist_ok=True)
+        self.spec.write_text(json.dumps({"version": 1, "assets": {"mage": {"path": "public/assets/live2d/mage/mage.json", "kind": "live2d", "status": "generated"}}}))
+
+    def test_a_registered_character_passes(self):
+        self.write_character()
+        code, result = run("register", self.pack, "--key", "mage", "--url", "assets/live2d/mage/mage.json", "--type", "live2d")
+        self.assertEqual((code, result["entry"]), (0, {"url": "assets/live2d/mage/mage.json", "type": "live2d", "key": "mage"}))
+        code, result = run("check", "--spec", self.spec, "--root", self.root, "--pack", self.pack, "mage")
+        self.assertEqual(code, 0, result)
+        self.assertEqual((result["results"][0]["actions"], result["results"][0]["parts"]), (["idle"], 2))
+
+    def test_spec_init_includes_live2d_and_keeps_delivery_records(self):
+        self.write_character()
+        run("register", self.pack, "--key", "mage", "--url", "assets/live2d/mage/mage.json", "--type", "live2d")
+        fresh = self.root / "art/new.json"
+        args = ("spec-init", "--pack", self.pack, "--root", self.root / "public", "--project", "demo", "-o", fresh)
+        self.assertEqual(run(*args)[1]["count"], 2)
+        self.assertEqual(json.loads(fresh.read_text())["assets"]["mage"]["kind"], "live2d")
+        run("spec-set", fresh, "mage", "status=final", 'source={"revision":9}')
+        run(*args)
+        mage = json.loads(fresh.read_text())["assets"]["mage"]
+        self.assertEqual((mage["status"], mage["source"]), ("final", {"revision": 9}))
+
+    def test_missing_files_outside_frames_and_wrong_type_are_reported(self):
+        self.write_character(frames={"textures/a.png": [40, 40, 30, 40]}, thumb=False)
+        run("register", self.pack, "--key", "mage", "--url", "assets/live2d/mage/mage.json")
+        code, result = run("check", "--spec", self.spec, "--root", self.root, "--pack", self.pack, "mage")
+        problems = " / ".join(result["results"][0]["problems"])
+        self.assertNotEqual(code, 0)
+        for expected in ("缺少缩略图", "装不下 1 张", "应为 live2d"):
+            self.assertIn(expected, problems)
+
+
 if __name__ == "__main__":
     unittest.main()

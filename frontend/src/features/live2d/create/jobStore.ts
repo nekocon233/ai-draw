@@ -1,4 +1,4 @@
-/** 自动制作的任务：列表、正在看的那个、清单的改动，和工程里的重画。进度由服务器推送，推送漏掉时靠重新取。 */
+/** 自动制作的任务：列表、正在看的那个、清单的改动，工程里的重画和加动作。进度由服务器推送，推送漏掉时靠重新取。 */
 import { create } from 'zustand';
 import { jobsApi, type StartRequest } from './jobsApi';
 import { finished, working, type JobDetail, type JobSummary, type Options, type Plan, type WorkerState } from './plan';
@@ -21,6 +21,13 @@ interface JobState {
   redraws: Record<string, JobSummary>;
   /** 做出当前工程的那个任务。 */
   madeBy: string | null;
+  /** 给当前工程加动作的任务，最近的在前。 */
+  actions: JobSummary[];
+  actionsProject: string | null;
+  /** 正在看的加动作任务（弹窗）。 */
+  actionView: string | null;
+  /** 刚做好、已经并进服务器上工程的新动作，等打开着的编辑器收进来。 */
+  arrivals: JobSummary[];
   notices: Notice[];
 
   refresh: () => Promise<void>;
@@ -38,12 +45,14 @@ interface JobState {
   remove: (jobId: string) => Promise<void>;
   receive: (summary: JobSummary) => void;
   loadRedraws: (projectId: string) => Promise<void>;
+  viewAction: (jobId: string | null) => void;
+  takeArrival: (jobId: string) => void;
   dismiss: (key: number) => void;
   reset: () => void;
 }
 
 const SAVE_MS = 900, RELOAD_MS = 1200;
-const blank = { enabled: false, worker: null, jobs: [], draft: null, job: null, error: null, active: {}, redraws: {}, madeBy: null, notices: [] };
+const blank = { enabled: false, worker: null, jobs: [], draft: null, job: null, error: null, active: {}, redraws: {}, madeBy: null, actions: [], actionsProject: null, actionView: null, arrivals: [], notices: [] };
 let saveTimer: number | undefined, reloadTimer: number | undefined, opened = 0, noticeKey = 0;
 
 const textOf = (error: unknown, fallback: string) => error instanceof Error && error.message ? error.message.split('\n')[0] : fallback;
@@ -134,19 +143,29 @@ export const useJobs = create<JobState>((set, get) => {
         window.clearTimeout(saveTimer);
         saveTimer = undefined;
       }
-      set({ jobs: get().jobs.filter(item => item.job_id !== jobId), notices: get().notices.filter(notice => notice.job.job_id !== jobId) });
+      const active = { ...get().active };
+      delete active[jobId];
+      set({ jobs: get().jobs.filter(item => item.job_id !== jobId), actions: get().actions.filter(item => item.job_id !== jobId), active, notices: get().notices.filter(notice => notice.job.job_id !== jobId) });
     },
 
     receive: summary => {
-      const { job, jobs, active, redraws, notices } = get();
-      const before = summary.kind === 'redraw' ? active[summary.job_id] : jobs.find(item => item.job_id === summary.job_id);
+      const { job, jobs, active, redraws, notices, actions, actionsProject, actionView } = get();
+      const side = summary.kind === 'redraw' || summary.kind === 'action';
+      const before = side ? active[summary.job_id] ?? actions.find(item => item.job_id === summary.job_id) : jobs.find(item => item.job_id === summary.job_id);
       const done = finished(before, summary);
       upsert(summary);
-      if (summary.kind === 'redraw') {
-        set({ active: byId([...Object.values(active).filter(item => item.job_id !== summary.job_id), ...(working(summary) ? [summary] : [])]) });
-        if (summary.part && redraws[summary.part]?.job_id === summary.job_id) set({ redraws: { ...redraws, [summary.part]: summary } });
+      if (side) set({ active: byId([...Object.values(active).filter(item => item.job_id !== summary.job_id), ...(working(summary) ? [summary] : [])]) });
+      if (summary.kind === 'redraw' && summary.part && redraws[summary.part]?.job_id === summary.job_id) set({ redraws: { ...redraws, [summary.part]: summary } });
+      let arrived = false;
+      if (summary.kind === 'action' && summary.project_id === actionsProject) {
+        set({ actions: [summary, ...actions.filter(item => item.job_id !== summary.job_id)] });
+        // 做好的新动作已经并进服务器上的工程；打开着的编辑器要把它收进来，到时候另外提醒
+        arrived = summary.status === 'done' && Boolean(summary.action) && Boolean(before) && working(before!);
+        if (arrived) set({ arrivals: [...get().arrivals, summary] });
       }
-      if (job?.job_id === summary.job_id) {
+      if ((summary.kind === 'action' && actionView === summary.job_id) || arrived) {
+        // 正在看这个任务的弹窗，或者马上会收进打开着的工程，不用另外提醒
+      } else if (job?.job_id === summary.job_id) {
         // 正在看的这个：状态马上更新，图层和清单要另外取
         set({ job: { ...job, ...summary } });
         window.clearTimeout(reloadTimer);
@@ -157,10 +176,12 @@ export const useJobs = create<JobState>((set, get) => {
       }
     },
     loadRedraws: async projectId => {
-      set({ redraws: {}, madeBy: null });
+      set({ redraws: {}, madeBy: null, actions: [], actionsProject: projectId, arrivals: [] });
       const found = await jobsApi.list(projectId).catch(() => null);
-      if (found) set({ enabled: found.enabled, worker: found.worker, madeBy: found.made_by, active: byId(found.redraws), redraws: Object.fromEntries(found.jobs.slice().reverse().filter(job => job.part).map(job => [job.part!, job])) });
+      if (found && get().actionsProject === projectId) set({ enabled: found.enabled, worker: found.worker, madeBy: found.made_by, active: byId(found.redraws), redraws: Object.fromEntries(found.jobs.slice().reverse().filter(job => job.part).map(job => [job.part!, job])), actions: found.actions ?? [] });
     },
+    viewAction: jobId => set({ actionView: jobId }),
+    takeArrival: jobId => set({ arrivals: get().arrivals.filter(item => item.job_id !== jobId) }),
     dismiss: key => set({ notices: get().notices.filter(notice => notice.key !== key) }),
     reset: () => { opened += 1; window.clearTimeout(saveTimer); window.clearTimeout(reloadTimer); saveTimer = undefined; set(blank); },
   };

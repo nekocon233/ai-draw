@@ -40,9 +40,10 @@ class Flaw:
 class Show:
     """从验收时出的逐帧图里取画面。"""
 
-    def __init__(self, frames: Path, reference: Path, stage: list, seconds: float, face: list) -> None:
+    def __init__(self, frames: Path, reference: Path, stage: list, seconds: float, face: list, *, side: bool = False) -> None:
         self.files = sorted(frames.glob("f*.png"))
-        self.fps = max(1, round((len(self.files) - 1) / seconds))
+        self.fps = max(1, (len(self.files) - 1) / seconds)
+        self.side = side
         self.stage, self.seconds = stage, seconds
         with Image.open(reference) as opened:
             image = opened.convert("RGBA")
@@ -84,7 +85,7 @@ class Show:
         return [round(index * step / self.fps, 2) for index in sorted(chosen)]
 
     def regions(self, times: list[float]) -> dict[str, tuple]:
-        """头部和身体两块。范围按选中的时刻里角色到过的地方定，身体只取到大腿：再往下不怎么动。"""
+        """按选中的时刻里角色到过的地方定范围。横版角色再加一块，放大检查两条腿和鞋。"""
         boxes = []
         for time in times:
             with Image.open(self.files[min(len(self.files) - 1, round(time * self.fps))]) as opened:
@@ -95,7 +96,10 @@ class Show:
         wide, high = x1 - x0, y1 - y0
         head = (max(left, x0 - wide * .22), max(top, y0 - high * .2), min(right, x1 + wide * .22), min(bottom, y1 + high * .22))
         body = (left, y1 - high * .25, right, min(bottom, y1 + (bottom - y1) * .52))
-        return {"头部": tuple(round(value) for value in head), "身体": tuple(round(value) for value in body)}
+        regions = {"头部": head, "身体": body}
+        if self.side:
+            regions["腿和鞋"] = (left, y1 + (bottom - y1) * .35, right, bottom)
+        return {name: tuple(round(value) for value in box) for name, box in regions.items()}
 
     # ------------------------------------------------------------ 拼图
     def plate(self, time: Optional[float], box: tuple, title: str) -> Image.Image:
@@ -195,7 +199,7 @@ JUDGED = {
     }}},
 }
 
-LOOK = """你是 2D 角色动画的质检，眼睛很尖，也很公道。有人把一张角色原图剪成几十个部件，绑上骨架，做成了一段待机动画。请放大看，把剪件、补画和绑定留下的毛病挑出来，交回去改。不要运行命令，只看图。
+LOOK = """你是 2D 角色动画的质检，眼睛很尖，也很公道。有人把一张角色原图剪成几十个部件，绑上骨架，做成了{what}。请放大看，把剪件、补画和绑定留下的毛病挑出来，交回去改。不要运行命令，只看图。
 
 附图按次序是：
 {listed}
@@ -250,7 +254,7 @@ def clean(value: dict, show: Show) -> Optional[Flaw]:
     return Flaw(*spot, tidy("what"), tidy("should"), weight, "act" if value.get("kind") == "act" else "draw") if tidy("what") else None
 
 
-def find(show: Show, plan: dict, folder: Path, ask: Callable[[Path, str, list[Path], dict], dict], known: Iterable[Flaw] = ()) -> list[Flaw]:
+def find(show: Show, plan: dict, folder: Path, ask: Callable[[Path, str, list[Path], dict], dict], known: Iterable[Flaw] = (), what: str = "一段待机动画") -> list[Flaw]:
     """看一遍，返回复核过的毛病，重的在前。ask 负责把图和话交给看图的人。known 是程序查出来的，也一起复核：特效本来就可以没有描线。"""
     folder.mkdir(parents=True, exist_ok=True)
     times = show.moments()
@@ -268,7 +272,7 @@ def find(show: Show, plan: dict, folder: Path, ask: Callable[[Path, str, list[Pa
     for time in times:
         for index, (name, box) in enumerate(regions.items()):
             add(f"at_{round(time * 100):04d}_{index}", show.plate(time, box, f"{time:.1f}"), f"成品在 {time:.2f} 秒的{name}，放大")
-    reply = ask(folder, LOOK.format(listed="\n".join(listed), story=story_of(plan), most=MOST), pictures, FOUND)
+    reply = ask(folder, LOOK.format(what=what, listed="\n".join(listed), story=story_of(plan), most=MOST), pictures, FOUND)
     flaws = [flaw for flaw in (clean(value, show) for value in reply.get("flaws") or [] if isinstance(value, dict)) if flaw][:MOST]
     return sorted(judge(show, together(known, flaws), folder / "judge", ask), key=lambda flaw: -flaw.weight)
 

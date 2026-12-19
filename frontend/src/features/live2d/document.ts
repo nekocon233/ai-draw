@@ -84,5 +84,33 @@ export const stepOf = (field: ControlField) => field.max - field.min > 40 ? .5 :
 export const fixed = (value: number, digits: number) => { const text = value.toFixed(digits); return Number(text) === 0 ? (0).toFixed(digits) : text; };
 export const clampTo = (value: number, field: ControlField) => Math.min(field.max, Math.max(field.min, value));
 
+/** 各个动作里这个分量实际取到的最小值和最大值，逐帧取样，波形也算。没有动作写到这个通道时返回 null。 */
+export function usedRange(actions: Action[], channel: string, index: number, evaluate: (action: Action, frame: number) => Values): [number, number] | null {
+  let low = Infinity, high = -Infinity;
+  for (const action of actions) {
+    if (!(channel in action.channels)) continue;
+    for (let frame = 0; frame <= action.frames; frame++) {
+      const value = evaluate(action, Math.min(frame, action.frames - 1e-4))[channel]?.[index] ?? 0;
+      low = Math.min(low, value);
+      high = Math.max(high, value);
+    }
+  }
+  return low <= high ? [low, high] : null;
+}
+
+/** 新范围有什么不对，没问题时返回 null。要包含静止时的数值，也不能比动作里用到的窄。 */
+export function rangeProblem(min: number, max: number, field: ControlField, used: [number, number] | null): string | null {
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return '请填写最小值和最大值';
+  if (min >= max) return '最小值要小于最大值';
+  const rest = field.default ?? 0, digits = decimalsOf(field);
+  if (min > rest || max < rest) return `范围要包含静止时的数值 ${fixed(rest, digits)}`;
+  if (used && (min > used[0] + 1e-6 || max < used[1] - 1e-6)) return `动作里用到了 ${fixed(used[0], digits)}～${fixed(used[1], digits)}，范围不能比这还窄`;
+  return null;
+}
+
+/** 范围是不是超出了制作时验过的范围。 */
+export const widerThan = (field: ControlField, verified: [number, number] | undefined) =>
+  Boolean(verified) && (field.min < verified![0] - 1e-9 || field.max > verified![1] + 1e-9);
+
 /** 和这一件同组的全部部件；没有分组时只有它自己。 */
 export const groupOf = (character: Character, partId: string): string[] => character.groups?.find(group => group.parts.includes(partId))?.parts.filter(id => character.parts.some(part => part.id === id)) ?? [partId];

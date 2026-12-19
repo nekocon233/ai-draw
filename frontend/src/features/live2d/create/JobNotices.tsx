@@ -11,6 +11,10 @@ export default function JobNotices() {
       const id = `live2d-${key}`, go = () => {
         notification.destroy(id);
         if (job.kind === 'redraw') useStudio.getState().openStudio(job.project_id === useStudio.getState().project?.project_id ? null : job.project_id);
+        else if (job.kind === 'action') {
+          useStudio.getState().openStudio(job.project_id === useStudio.getState().project?.project_id ? null : job.project_id);
+          useJobs.getState().viewAction(job.job_id);
+        }
         else if (job.status === 'done') useStudio.getState().openStudio(job.project_id);
         else void useStudio.getState().openJob(job.job_id);
       };

@@ -1,7 +1,10 @@
 """一条命令跑完验收，并拼好给人看的图。
 
 用法：python kit/check.py <成品目录> --ref inputs/ref.png --work work/check [--layers inputs/layers] [--face 左,上,右,下] [--quick]
+                         [--action 动作编号 --controls 新滑块,…]
   --layers 是拆好的图层，用来认出哪里是背景；--face 是脸部区域（角色坐标），用来拼放大图；--quick 只取 24 fps，边做边看用，最后一次不要加。
+  --action 查的是 actions/<编号>.json（默认 idle）。给做好的角色加动作时用：只查这段动作，滑块范围不查，推到头只看 --controls 列出的新滑块。
+  --view side 是横版游戏用的正侧面角色：滑块范围按侧面的目标查（四肢分近侧 N、远侧 F，腿用 ik 和脚的目标点）。不写时，character.json 有 facing 就当侧面。
 
 结果在 --work 里：
   compare.png   静止时和原图并排对比
@@ -14,6 +17,7 @@
 """
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +34,25 @@ from pack import pack  # noqa: E402
 
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 INK_GOAL, INK_FLOOR = .84, .80
+# 标准通道的滑块范围至少要这么大（角度）：(通道, 分量, 名字, 两边各要到多少, 往一边最远要到多少, 两头加起来至少多宽)。
+# 和 brief.md「滑块范围」一节、前端「放宽骨骼幅度」的预设一致。手臂往哪边是正由制作的人定，所以手臂只看最远和总宽。
+RANGES = (
+    ("faceX", 0, "脸朝左右", 20, 0, 0), ("faceY", 0, "抬头低头", 15, 0, 0), ("faceZ", 0, "歪头", 15, 0, 0),
+    ("armL", 0, "左臂肩角", 0, 60, 90), ("armL", 1, "左臂肘角", 0, 45, 50), ("armL", 2, "左臂腕角", 30, 0, 0),
+    ("armR", 0, "右臂肩角", 0, 60, 90), ("armR", 1, "右臂肘角", 0, 45, 50), ("armR", 2, "右臂腕角", 30, 0, 0),
+)
+# 侧面角色：(通道, 分量, 名字, 往负方向至少到, 往正方向至少到)。和 brief.md 侧面的「滑块范围」一致，正负按那里写的方向
+SIDE_RANGES = (
+    ("faceY", 0, "抬头低头", -15, 15), ("faceX", 0, "往镜头转、往里转", -8, 8),
+    ("armN", 0, "近侧肩角（往前为正）", -45, 60), ("armN", 1, "近侧肘角（往前弯为正）", -5, 90), ("armN", 2, "近侧腕角", -30, 30),
+    ("armF", 0, "远侧肩角（往前为正）", -45, 60), ("armF", 1, "远侧肘角（往前弯为正）", -5, 90), ("armF", 2, "远侧腕角", -30, 30),
+    ("footN", 2, "近侧脚尖", -30, 30), ("footF", 2, "远侧脚尖", -30, 30),
+)
+# 脚的目标点按腿长算：(通道, 分量, 名字, 往负方向至少到几倍腿长, 往正方向至少到几倍腿长)
+SIDE_REACH = (
+    ("footN", 0, "近侧脚前后", .45, .45), ("footF", 0, "远侧脚前后", .45, .45),
+    ("footN", 1, "近侧脚抬起", 0, .45), ("footF", 1, "远侧脚抬起", 0, .45),
+)
 facts, spots = [], []  # spots：要放大看的具体位置，最后拼进 spots.png
 
 
@@ -186,8 +209,97 @@ def extreme_poses(controls: dict) -> list[dict]:
     return poses
 
 
-def check_poses(out: Path, character: dict, work: Path) -> None:
-    poses = extreme_poses(character["controls"])
+def short_ranges(controls: dict) -> tuple[list[str], bool]:
+    """比目标窄的标准通道，以及有没有按 armL / armR 命名的手臂。"""
+    short = []
+    for channel, index, label, both, reach, span in RANGES:
+        fields = (controls.get(channel) or {}).get("fields") or []
+        if index >= len(fields):
+            continue
+        low, high = fields[index]["min"], fields[index]["max"]
+        if min(-low, high) < both - 1e-6 or max(-low, high) < reach - 1e-6 or high - low < span - 1e-6:
+            short.append(f"{label} {low:g}～{high:g}°")
+    return short, any(name in controls for name in ("armL", "armR"))
+
+
+def legs(character: dict):
+    """侧面角色用胯上的两条 IK 链控制脚，手臂的 IK 不参与落脚检查。"""
+    for bone in character.get("bones") or []:
+        if bone.get("kind") != "ik" or bone.get("parent") != "hip" or not bone.get("end"):
+            continue
+        length = float(np.hypot(*np.subtract(bone["hinge"], bone["at"])) + np.hypot(*np.subtract(bone["to"], bone["hinge"])))
+        if bone["to"][1] - bone["at"][1] > .6 * length:
+            yield bone, length
+
+
+def leg_length(character: dict) -> float:
+    return max((length for _, length in legs(character)), default=0.0)
+
+
+def short_side_ranges(character: dict) -> list[str]:
+    """侧面角色比目标窄的滑块，和缺的东西。"""
+    controls, short = character["controls"], []
+    if character.get("facing") not in ("right", "left"):
+        short.append("character.json 没写 facing（侧面朝右写 \"right\"）")
+
+    def field(channel: str, index: int):
+        fields = (controls.get(channel) or {}).get("fields") or []
+        return fields[index] if index < len(fields) else None
+
+    for channel, index, label, low, high in SIDE_RANGES:
+        found = field(channel, index)
+        if found is None:
+            short.append(f"没有 {channel} 的{label}")
+        elif found["min"] > low + 1e-6 or found["max"] < high - 1e-6:
+            short.append(f"{label} {found['min']:g}～{found['max']:g}°，要到 {low:g}～{high:g}°")
+    leg = leg_length(character)
+    if not leg:
+        short.append("腿没有用 ik（髋、膝、踝），找不到腿长")
+        return short
+    targets = {bone["end"] for bone, _ in legs(character)}
+    if len(targets) < 2:
+        short.append("两条腿需要各自独立的 ik 和脚部目标点")
+    for bone, _ in legs(character):
+        x, y = bone["at"]
+        dx, dy = bone["to"][0] - x, bone["to"][1] - y
+        bend = (bone["hinge"][0] - x) * dy - (bone["hinge"][1] - y) * dx
+        if bend * (-1 if character.get("facing") == "left" else 1) <= 0:
+            short.append(f"{bone['id']} 的膝盖要在髋踝连线前方，否则抬腿不能向前弯")
+    for channel, index, label, low, high in SIDE_REACH:
+        found = field(channel, index)
+        if found is None:
+            short.append(f"没有 {channel} 的{label}")
+        elif found["min"] > -low * leg + 1e-6 or found["max"] < high * leg - 1e-6:
+            short.append(f"{label} {found['min']:g}～{found['max']:g} 像素，腿长 {leg:.0f}，要到 {-low * leg:.0f}～{high * leg:.0f}")
+    hip = field("hip", 1)
+    if hip is None:
+        short.append("没有 hip 的胯纵移")
+    elif hip["max"] < .15 * leg - 1e-6:
+        short.append(f"胯纵移 {hip['min']:g}～{hip['max']:g} 像素，下蹲要到腿长的一成五（{.15 * leg:.0f}）")
+    return short
+
+
+def check_ranges(character: dict, view: str = "front") -> None:
+    if view == "side":
+        short = short_side_ranges(character)
+        if short:
+            fact("range", "滑块范围（侧面）", "；".join(short[:8]), "bad", "目标见任务书侧面的「滑块范围」一节，推到头也要干净")
+        else:
+            fact("range", "滑块范围（侧面）", f"达到目标，腿长 {leg_length(character):.0f} 像素")
+        return
+    short, arms = short_ranges(character["controls"])
+    if short:
+        fact("range", "滑块范围", "比目标窄：" + "、".join(short), "bad", "范围目标见任务书「滑块范围」一节，推到头也要干净")
+    else:
+        fact("range", "滑块范围", "达到目标" if arms else "转头达到目标；没有 armL / armR，手臂没有查", "ok" if arms else "look", "" if arms else "能自由活动的手臂通道要叫 armL / armR")
+
+
+def check_poses(out: Path, character: dict, work: Path, only: list[str] | None = None) -> None:
+    controls = character["controls"] if only is None else {name: character["controls"][name] for name in only if name in character["controls"]}
+    if not controls:
+        print("== 极限姿势：没有新加的滑块，不用查")
+        return
+    poses = extreme_poses(controls)
     print(f"== 极限姿势 {len(poses)} 个：turn.png 看漏缝和断线，dark.png 看白边。要自己放大看")
     for name, background in (("turn", "#ff00ff"), ("dark", "#10142a")):
         node("poses.mjs", out, work / f"{name}.png", json.dumps(poses), "--cols", 8, "--cell", 300, "--bg", background)
@@ -209,7 +321,12 @@ def bare_rims(pixels: np.ndarray) -> list[tuple[int, float, float]]:
     return [(int(stats[i][4]), *centers[i]) for i in range(1, total) if stats[i][4] >= 6]
 
 
-def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: int, face: list) -> None:
+def sample_rate(seconds: float, target: int) -> float:
+    """整圈等间距取样，最后一个样本正好在动作终点。15 帧 / 24 fps 在 60 Hz 下是 37.5 个间隔。"""
+    return max(1, round(seconds * target)) / seconds
+
+
+def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: float, face: list, loop: bool = True) -> list[dict]:
     folder, stage = work / "frames", character["stage"]
     shutil.rmtree(folder, ignore_errors=True)
     node("render.mjs", "frames", out / "idle.html", folder, "--fps", fps, "--duration", seconds + 1 / fps)
@@ -235,8 +352,9 @@ def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: in
                 holes.setdefault((round(spot[0] / 24), round(spot[1] / 24)), []).append((int(area), index, *spot))
     last = pixels
     print("== 动作")
-    seam = int((np.abs(first - last).max(axis=2) > 2).sum())
-    fact("loop", "首尾相接", "同一画面" if not seam else f"{seam} 个像素不同", "ok" if not seam else "bad")
+    if loop:
+        seam = int((np.abs(first - last).max(axis=2) > 2).sum())
+        fact("loop", "首尾相接", "同一画面" if not seam else f"{seam} 个像素不同", "ok" if not seam else "bad")
     fact("edge", "碰到画布边缘", "没有" if not touching else f"{len(touching)} 帧", "ok" if not touching else "bad", "" if not touching else f"从 {touching[0] / fps:.2f} 秒开始")
 
     places = gather(bare)
@@ -253,7 +371,8 @@ def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: in
     jumps = sorted(((moves[i] / max(1e-6, around[i]), i / fps) for i in range(count) if moves[i] > 2.6 * around[i] and moves[i] > 1.2 * middle), reverse=True)
     fact("jump", "突跳", "没有" if not jumps else "、".join(f"{at:.2f} 秒" for _, at in jumps[:5]), "ok" if not jumps else "look", "" if not jumps else "换表情、道具突然出现这类可以忽略")
     still = int((moves < middle * .04).sum())
-    fact("still", "完全定住的时刻", "没有" if not still else f"{still / fps:.1f} 秒", "ok" if still < count * .03 else "bad")
+    # 只播一遍的动作可以在命中、收招时停一下，只提醒
+    fact("still", "完全定住的时刻", "没有" if not still else f"{still / fps:.1f} 秒", "ok" if still < count * .03 else "bad" if loop else "look")
     rare = sorted((max(group) + (len(group),) for group in holes.values() if len(group) < count * .5), reverse=True)
     for area, index, x, y, times in rare[:10]:
         print(f"  小空隙 {index / fps:.2f} 秒 ({x}, {y}) {area} 像素，出现 {times} 帧")
@@ -280,9 +399,52 @@ def check_motion(out: Path, character: dict, work: Path, seconds: float, fps: in
     cost = node("render.mjs", "bench", out / "idle.html", "-", "--duration", seconds)["milliseconds"]
     fact("speed", "每帧计算", f"{cost} 毫秒", "ok" if cost <= 3 else "look")
     contact_sheets(files, work, fps, stage, face)
+    return rows
 
 
-def contact_sheets(files: list[Path], work: Path, fps: int, stage: list, face: list) -> None:
+def contact_speeds(rows: list[dict], part: str, fps: float) -> list[float]:
+    """按鞋的实际轨迹找支撑期。两只鞋在原图上的落点可能一高一低，不能共用画面最低的一行。"""
+    points = [row.get(part) for row in rows]
+    ground = max((p[1] for p in points if p is not None), default=0)
+    return [(b[0] - a[0]) * fps for a, b in zip(points, points[1:])
+            if a is not None and b is not None and min(a[1], b[1]) >= ground - 3]
+
+
+def check_slide(character: dict, rows: list[dict], fps: float, seconds: float, travel) -> None:
+    """各自求两只鞋支撑期的速度误差，较差的一只决定评级。"""
+    if not travel:
+        fact("slide", "支撑脚打滑", "没写 travel", "bad", "原地走、跑必须写 travel，值是支撑脚的后移速度乘以完整一圈的时长")
+        return
+    want = (1 if character["facing"] == "left" else -1) * travel / seconds
+    errors = {}
+    for bone, _ in legs(character):
+        shoes = [part for part in character["parts"] if part.get("bind") == bone["end"] and not part.get("hidden")]
+        if not shoes:
+            continue
+        shoe = max(shoes, key=lambda part: part["rect"][2] * part["rect"][3])
+        speeds = contact_speeds(rows, shoe["id"], fps)
+        if len(speeds) >= 3:
+            errors[bone["end"]] = float(np.median(np.abs(np.array(speeds) - want))) / abs(want)
+    share = max(errors.values(), default=0)
+    result = "、".join(f"{name} 差 {error:.1%}" for name, error in errors.items())
+    if len(errors) < 2:
+        result += "（未测到两只鞋完整的支撑期）"
+    level = "bad" if share > .35 else "look" if share > .15 or len(errors) < 2 else "ok"
+    fact("slide", "支撑脚打滑", f"应每秒后移 {abs(want):.0f} 像素，{result}", level,
+         "" if level == "ok" else "两只鞋分别直接绑定脚的目标点，踩地期间匀速后移，速度为 travel ÷ 时长")
+
+
+def check_jump(action: dict) -> None:
+    takeoff = [f for f, name in action.get("events") or [] if name == "takeoff"]
+    land = [f for f, name in action.get("events") or [] if name == "land"]
+    if action.get("loop") is not False or len(takeoff) != 1 or len(land) != 1 or not 0 < takeoff[0] < land[0] <= action["frames"]:
+        fact("flight", "起跳与落地", "起落事件或循环设置不正确", "bad", "跳跃只播一次，蹬地时写 takeoff，随后着地时写 land")
+        return
+    duration = (land[0] - takeoff[0]) / action["fps"]
+    fact("flight", "起跳与落地", f"腾空 {duration:.2f} 秒", "ok" if .4 <= duration <= .6 else "look")
+
+
+def contact_sheets(files: list[Path], work: Path, fps: float, stage: list, face: list) -> None:
     count, font = len(files) - 1, ImageFont.truetype(FONT, 20)
     for name, box, background in (("sheet", None, "#f4f1ea"), ("face", face, "#10142a")):
         tiles = []
@@ -304,7 +466,7 @@ def contact_sheets(files: list[Path], work: Path, fps: int, stage: list, face: l
         sheet.save(work / f"{name}.png")
 
 
-def spot_sheet(folder: Path, reference: Path, work: Path, fps: int, stage: list) -> None:
+def spot_sheet(folder: Path, reference: Path, work: Path, fps: float, stage: list) -> None:
     """每处放大六倍：上面是成品那一刻，下面是原图同一处。"""
     (work / "spots.png").unlink(missing_ok=True)
     if not spots:
@@ -335,26 +497,46 @@ def main() -> int:
     parser.add_argument("--layers", default="")
     parser.add_argument("--face", default="")
     parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--action", default="idle")
+    parser.add_argument("--controls", default=None)
+    parser.add_argument("--view", choices=("front", "side"), default=None)
     args = parser.parse_args()
     out, work = Path(args.out), Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
-    if pack(out):
+    if not (out / f"actions/{args.action}.json").is_file():
+        print(f"没有 actions/{args.action}.json")
+        return 1
+    if pack(out, args.action):
         return 1
     character = json.loads((out / "character.json").read_text(encoding="utf-8"))
-    action = json.loads((out / "actions/idle.json").read_text(encoding="utf-8"))
+    action = json.loads((out / f"actions/{args.action}.json").read_text(encoding="utf-8"))
+    whole = args.action == "idle" and args.controls is None  # 做整个角色；否则是给做好的角色加一段动作
+    view = args.view or ("side" if character.get("facing") else "front")
     stage = character["stage"]
     left, top, width, height = stage
     face = [float(value) for value in args.face.split(",")] if args.face else [left + width * .25, top + height * .1, left + width * .75, top + height * .5]
-    fps = 24 if args.quick else 60
+    seconds = action["frames"] / action["fps"]
+    fps = sample_rate(seconds, 24 if args.quick else 60)
     check_rest(out, Path(args.ref), work, stage)
     if args.layers:
         check_paper(out, Path(args.ref), Path(args.layers), work, stage)
     check_lines(out, character, work)
-    check_poses(out, character, work)
-    check_motion(out, character, work, action["frames"] / action["fps"], fps, face)
+    if whole:
+        check_ranges(character, view)
+    check_poses(out, character, work, None if whole else [name for name in (args.controls or "").split(",") if name])
+    rows = check_motion(out, character, work, seconds, fps, face, action.get("loop") is not False)
+    if character.get("facing") and not whole:
+        label = action.get("label") or ""
+        if re.match(r"jump(?:$|[_-])", args.action, re.I) or label in ("跳", "跳跃", "原地跳"):
+            check_jump(action)
+        elif action.get("travel") or re.match(r"(walk|run|jog|sprint)(?:$|[_-])", args.action, re.I) or label in ("走路", "跑步"):
+            if action.get("loop") is False:
+                fact("slide", "支撑脚打滑", "走、跑需要循环播放", "bad")
+            else:
+                check_slide(character, rows, fps, seconds, action.get("travel"))
     spot_sheet(work / "frames", Path(args.ref), work, fps, stage)
     bad = [item for item in facts if item["level"] == "bad"]
-    report = {"facts": facts, "spots": spots, "parts": len(character["parts"]), "chains": len((character.get("physics") or {}).get("chains") or {}), "seconds": action["frames"] / action["fps"]}
+    report = {"facts": facts, "spots": spots, "parts": len(character["parts"]), "chains": len((character.get("physics") or {}).get("chains") or {}), "seconds": action["frames"] / action["fps"], **({} if whole else {"action": args.action})}
     (work / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     print("结论：" + ("通过" if not bad else "没通过：" + "、".join(item["label"] for item in bad)))
     return 0

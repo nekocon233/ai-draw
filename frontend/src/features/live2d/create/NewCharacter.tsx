@@ -1,19 +1,19 @@
 import { useEffect, useState } from 'react';
-import { Button, Input } from 'antd';
+import { Button, Checkbox, Input } from 'antd';
 import { useStudio } from '../store';
 import type { Draft } from './jobStore';
 import { jobsApi } from './jobsApi';
 
-const NEEDS = ['只有一个角色，从头到脚都在画面里', '正面或四分之三侧面，手脚没有完全叠在一起', '背景干净；不是白底会自动抠掉'];
+const NEEDS = ['只有一个角色，从头到脚都在画面里', '正面或四分之三侧面，手脚没有完全叠在一起；横版游戏用的正侧面也可以', '背景干净；不是白底会自动抠掉'];
 const IDEAS = ['听见动静，抬头看一眼', '打个哈欠，揉揉眼睛', '被风吹了一下，扶住帽子', '得意地笑一下'];
 
 export default function NewCharacter({ draft }: { draft: Draft }) {
-  const [wish, setWish] = useState(''), [busy, setBusy] = useState(false), [failure, setFailure] = useState<string | null>(null);
+  const [wish, setWish] = useState(''), [side, setSide] = useState(false), [busy, setBusy] = useState(false), [failure, setFailure] = useState<string | null>(null);
   useEffect(() => () => { if (draft.file) URL.revokeObjectURL(draft.preview); }, [draft]);
   const begin = async () => {
     setBusy(true); setFailure(null);
     try {
-      const job = await jobsApi.create({ file: draft.file, url: draft.url, messageId: draft.messageId, wish: wish.trim() });
+      const job = await jobsApi.create({ file: draft.file, url: draft.url, messageId: draft.messageId, wish: wish.trim(), view: side ? 'side' : 'front' });
       useStudio.getState().openJob(job);
     } catch (error) {
       setFailure(error instanceof Error ? error.message.split('\n')[0] : '没有开始');
@@ -33,6 +33,10 @@ export default function NewCharacter({ draft }: { draft: Draft }) {
             <Input.TextArea value={wish} maxLength={600} autoSize={{ minRows: 3, maxRows: 8 }} placeholder="不填就由 AI 按角色的性格安排一段 10 秒左右的待机" onChange={event => setWish(event.target.value)} />
           </label>
           <div className="l2d-ideas" aria-label="动作示例">{IDEAS.map(text => <button key={text} type="button" onClick={() => setWish(text)}>{text}</button>)}</div>
+          <Checkbox className="l2d-side-choice" checked={side} onChange={event => setSide(event.target.checked)}>
+            <strong>横版游戏用的正侧面角色（朝右）</strong>
+            <small>四肢按近侧、远侧分开拆，腿做成能走能跑的骨架；做好以后在动作菜单里让 AI 加走、跑、跳</small>
+          </Checkbox>
           {failure && <p className="l2d-alert" role="alert">{failure}</p>}
         </div>
         <footer className="l2d-create-foot">

@@ -73,19 +73,34 @@ def cmd_register(args):
 
 
 def cmd_spec_init(args):
-    """Seed a spec from the image entries of a pack; the agent then annotates anchors, facing and code refs."""
+    """Seed a spec from images and Live2D characters without losing existing delivery records."""
     pack = read_json(args.pack)
     root = Path(args.root)
     existing = read_json(args.out).get("assets", {}) if Path(args.out).exists() else {}
     assets = {}
     for section, entry in pack_entries(pack):
-        if entry.get("type") != "image":
+        if entry.get("type") not in ("image", "live2d"):
+            continue
+        key = entry["key"]
+        if key in existing:
+            assets[key] = existing[key]
             continue
         path = root / entry["url"]
         if not path.exists():
             continue
+        if entry["type"] == "live2d":
+            data = read_json(path)
+            if data.get("format") != "ai-draw-live2d":
+                continue
+            source = data.get("source") or {}
+            assets[key] = {
+                "path": str(path), "section": section, "kind": "live2d", "status": "generated",
+                "ai": True, "notes": "", "origin": data.get("anchor", [0.5, 1]),
+                "source": {"live2d_project": source.get("project"), "revision": source.get("revision")},
+            }
+            continue
         facts = image_facts(path)
-        assets[entry["key"]] = existing.get(entry["key"]) or {
+        assets[key] = {
             "path": str(path),
             "section": section,
             "size": {"w": facts["width"], "h": facts["height"]},
@@ -151,6 +166,31 @@ def check_animation(path: Path, asset: dict, entry, facts: dict, result: dict) -
     return problems
 
 
+def check_live2d(path: Path, entry, result: dict) -> list:
+    """Live2D Studio 角色：<key>.json 加同目录同名的图集 .png 和缩略图 .thumb.png，asset pack 里登记为 live2d。"""
+    problems = []
+    try:
+        data = read_json(path)
+    except ValueError:
+        return ["不是合法的 JSON"]
+    if data.get("format") != "ai-draw-live2d":
+        return ["不是 ai-draw Live2D 角色（format 不对）"]
+    stem = path.with_suffix("")
+    for suffix, label in ((".png", "图集"), (".thumb.png", "缩略图")):
+        if not stem.with_name(stem.name + suffix).exists():
+            problems.append(f"缺少{label} {stem.name}{suffix}")
+    atlas = stem.with_name(stem.name + ".png")
+    if atlas.exists():
+        width, height = image_facts(atlas)["width"], image_facts(atlas)["height"]
+        outside = [name for name, (x, y, w, h) in data.get("atlas", {}).get("frames", {}).items() if x + w > width or y + h > height]
+        if outside:
+            problems.append(f"图集 {width}×{height} 装不下 {len(outside)} 张部件贴图")
+    result.update(actions=sorted(data.get("actions", {})), parts=len(data.get("character", {}).get("parts", [])), default=data.get("default"))
+    if entry is not None and entry.get("type") != "live2d":
+        problems.append(f"asset pack 里的类型是 {entry.get('type')}，应为 live2d")
+    return problems
+
+
 def check_asset(key: str, asset: dict, root: Path, registered: dict) -> dict:
     problems = []
     path = Path(asset["path"])
@@ -158,6 +198,14 @@ def check_asset(key: str, asset: dict, root: Path, registered: dict) -> dict:
     result = {"key": key, "status": asset.get("status"), "problems": problems}
     if not path.exists():
         problems.append(f"文件不存在：{asset['path']}")
+        return result
+    if asset.get("kind") == "live2d":
+        problems.extend(check_live2d(path, registered.get(key), result))
+        entry = registered.get(key)
+        if entry is None:
+            problems.append("没有登记在 asset pack 里")
+        elif entry.get("url") and not str(asset["path"]).endswith(str(entry["url"])):
+            problems.append(f"asset pack 里的地址是 {entry['url']}")
         return result
     facts = image_facts(path)
     result.update(width=facts["width"], height=facts["height"], mode=facts["mode"])
@@ -214,7 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
     register.add_argument("pack")
     register.add_argument("--key", required=True)
     register.add_argument("--url", required=True, help="相对 public/ 的地址，如 assets/characters/heroine.png")
-    register.add_argument("--type", choices=("image", "spritesheet", "atlas"), default="image")
+    register.add_argument("--type", choices=("image", "spritesheet", "atlas", "live2d"), default="image",
+                          help="live2d：Live2D Studio 角色，url 指向 <key>.json（一般用 aidraw live2d export 登记）")
     register.add_argument("--section", default="section1")
     register.add_argument("--frame-width", type=int)
     register.add_argument("--frame-height", type=int)

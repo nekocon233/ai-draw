@@ -16,6 +16,9 @@ const UndoGlyph = draw('M8.5 5L4 9.5 8.5 14M4 9.5h10.5a5.5 5.5 0 0 1 0 11H11');
 const RedoGlyph = draw('M15.5 5L20 9.5 15.5 14M20 9.5H9.5a5.5 5.5 0 0 0 0 11H13');
 const StudioGlyph = draw('M12 3l8.5 6.2-3.2 10.1H6.7L3.5 9.2zM12 3v8m0 0L3.5 9.2M12 11l8.5-1.8M12 11l-5.3 8.3M12 11l5.3 8.3');
 
+// 缓动的曲线形状：左下的关键帧到右上的关键帧
+const EASE = { none: draw('M4 19C9 17 15 8 20 5'), in: draw('M4 19C8 10 13 5 20 5'), out: draw('M4 19C11 19 16 14 20 5'), both: draw('M4 19C12 19 12 5 20 5') };
+
 export const CursorIcon = (props: Props) => <Icon component={Cursor} {...props} />;
 export const BoneIcon = (props: Props) => <Icon component={BoneGlyph} {...props} />;
 export const MeshIcon = (props: Props) => <Icon component={MeshGlyph} {...props} />;
@@ -24,3 +27,4 @@ export const SoloIcon = (props: Props) => <Icon component={SoloGlyph} {...props}
 export const StudioIcon = (props: Props) => <Icon component={StudioGlyph} {...props} />;
 export const UndoIcon = (props: Props) => <Icon component={UndoGlyph} {...props} />;
 export const RedoIcon = (props: Props) => <Icon component={RedoGlyph} {...props} />;
+export const EaseIcon = ({ mode, ...props }: Props & { mode: keyof typeof EASE }) => <Icon component={EASE[mode]} {...props} />;

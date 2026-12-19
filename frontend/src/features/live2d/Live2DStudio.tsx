@@ -10,6 +10,7 @@ import PartsPanel from './PartsPanel';
 import ProjectMenu from './ProjectMenu';
 import ProjectPicker from './ProjectPicker';
 import { useJobs } from './create/jobStore';
+import { jobsApi } from './create/jobsApi';
 import type { StageController } from './stageController';
 import StageView from './StageView';
 import { currentAction, currentDocument, stage, useStudio, type SaveState } from './store';
@@ -21,6 +22,7 @@ import './Live2DStudio.css';
 const PartPainter = lazy(() => import('./PartPainter'));
 const ExportDialog = lazy(() => import('./ExportDialog'));
 const CreateWizard = lazy(() => import('./create/CreateWizard'));
+const ActionJobDialog = lazy(() => import('./create/ActionJobDialog'));
 
 const THEME = {
   token: { colorPrimary: '#d6336c', colorPrimaryHover: '#e8437f', colorPrimaryActive: '#b82a5b', colorTextLightSolid: '#ffffff', borderRadius: 8 },
@@ -111,10 +113,32 @@ function removeKeyHere() {
 
 const typing = (target: EventTarget | null) => target instanceof HTMLElement && (target.isContentEditable || (target.matches('input, textarea, select, [role="combobox"]') && !target.matches('input[type="range"]')));
 
+/** AI 做好的新动作已经并进服务器上的工程：收进打开着的这一份，告诉用户。 */
+function useArrivals(projectId: string) {
+  const { notification } = App.useApp(), arrivals = useJobs(state => state.arrivals);
+  useEffect(() => {
+    for (const job of arrivals) {
+      useJobs.getState().takeArrival(job.job_id);
+      if (job.project_id !== projectId || !job.action) continue;
+      const name = job.action;
+      void Promise.all([live2dApi.get(projectId), jobsApi.get(job.job_id)]).then(async ([detail, full]) => {
+        const base = full.report?.revision?.[0];
+        const taken = base !== undefined && await useStudio.getState().absorbAction(detail, base, name, job.name);
+        notification[taken ? 'success' : 'warning']({
+          key: `live2d-action-${job.job_id}`, title: 'Live2D Studio', duration: taken ? 10 : 0,
+          description: taken ? `AI 做的新动作“${job.name}”已经加进来，正在播放。不满意可以撤销，或者直接改关键帧。` : `新动作“${job.name}”已经存进工程，但这里打开的不是最新的一版。先保存好手上的改动，再从“打开”里重新载入这个工程。`,
+        });
+      }, () => undefined);
+    }
+  }, [arrivals, projectId, notification]);
+}
+
 function Workspace() {
   const project = useStudio(state => state.project)!;
   const [painting, setPainting] = useState<Part | null>(null);
+  const actionView = useJobs(state => state.actionView);
   const keep = useCallback((created: StageController | null) => { stage.controller = created; }, []);
+  useArrivals(project.project_id);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -170,6 +194,7 @@ function Workspace() {
       <PartsPanel baseUrl={project.base_url} />
       <div className="l2d-middle"><StageView baseUrl={project.base_url} onController={keep} /><TimelineBar /></div>
       <Inspector baseUrl={project.base_url} onPaint={setPainting} />
+      {actionView && <Suspense fallback={null}><ActionJobDialog key={actionView} jobId={actionView} onClose={() => useJobs.getState().viewAction(null)} /></Suspense>}
       {painting && (
         <Suspense fallback={<div className="lazy-component-loading" role="status">正在打开画板...</div>}>
           <PartPainter key={painting.id} part={painting} character={currentDocument()!.character} baseUrl={project.base_url} sourceUrl={project.source_image} onClose={() => setPainting(null)} />

@@ -17,5 +17,6 @@
 
 - 写代码前读当前安装版本的 `node_modules/phaser/skills/loading-assets/SKILL.md` 和 `animations/SKILL.md`（Phaser 4）。
 - 单张图片用 `image`；固定网格的帧动画用 `spritesheet`（`frameConfig.frameWidth/frameHeight`）；帧尺寸不一致时用 `atlas`。序列帧属于第二阶段。
+- Live2D Studio 的角色用 `aidraw live2d export` 交付，asset pack 里的类型是 `live2d`，见 [live2d.md](live2d.md)。
 - 光照：MULTIPLY 光照图会把颜色整体压暗，素材要按“全亮时的固有色”画；`emissive` 及以上的层不会被压暗。
 - 不要编辑 Phaser Editor 生成的代码区和 `.scene` 文件；场景布置由用户在编辑器里完成。

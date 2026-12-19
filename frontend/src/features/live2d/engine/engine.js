@@ -44,8 +44,12 @@
   }
 
   // ------------------------------------------------------------------ 动作
-  /** 关键帧用单调 Hermite 插值，平台和局部极值的切线为零。 */
-  function sample(rows, f) {
+  /** 这个关键帧在 side 那一侧（in 是进来的一段，out 是出去的一段）标了缓动。 */
+  const eased = (ease, frame, side) => ease.some(([at, mode]) => at === frame && (mode === side || mode === 'both'));
+
+  /** 关键帧用单调 Hermite 插值，平台和局部极值的切线为零。
+   *  ease 是这个通道的缓动标记 [[帧, 'in' | 'out' | 'both'], …]：缓入的关键帧，进来的那一段到它时速度为零；缓出的，出去的那一段从它起步时速度为零。 */
+  function sample(rows, f, ease) {
     let i = 0;
     while (i < rows.length - 2 && rows[i + 1][0] <= f) i++;
     const b = rows[i], c = rows[i + 1] || b, a = rows[i - 1] || b, d = rows[i + 2] || c;
@@ -54,9 +58,10 @@
       const x = (b[j] - a[j]) / (b[0] - a[0] || 1), y = (c[j] - b[j]) / (c[0] - b[0] || 1);
       return x * y > 0 ? 2 * x * y / (x + y) : 0;
     };
+    const start = !(ease && eased(ease, b[0], 'out')), end = !(ease && eased(ease, c[0], 'in'));
     const v = [];
     for (let j = 1; j < b.length; j++) {
-      v.push(lerp(b[j], c[j], smooth(t)) + w * t * (1 - t) * ((1 - t) * slope(a, b, c, j) - t * slope(b, c, d, j)));
+      v.push(lerp(b[j], c[j], smooth(t)) + w * t * (1 - t) * ((1 - t) * (start ? slope(a, b, c, j) : 0) - t * (end ? slope(b, c, d, j) : 0)));
     }
     return v;
   }
@@ -65,7 +70,7 @@
   function evaluate(action, f) {
     const values = {};
     for (const [k, channel] of Object.entries(action.channels)) {
-      if (Array.isArray(channel)) values[k] = sample(channel, f);
+      if (Array.isArray(channel)) values[k] = sample(channel, f, action.ease?.[k]);
       else {
         const t = 2 * Math.PI * f / action.frames;
         values[k] = channel.waves.map(terms => terms.reduce((s, [amp, cycles, phase = 0, delay = 0]) => {
@@ -265,11 +270,12 @@
     return q > .001 ? Math.tanh(q) / q : 1;
   }
 
-  /** 算好整圈的弹簧位移：固定步长先空跑几圈进入稳定循环，再记下最后一圈，播放时查表插值，所以乱序取帧也一致。 */
+  /** 算好整圈的弹簧位移：固定步长先空跑几圈进入稳定循环，再记下最后一圈，播放时查表插值，所以乱序取帧也一致。
+   *  不循环的动作（loop: false）从静止开始只往后算一遍，不绕回开头，播完停在最后一刻。 */
   function bake(rig, action) {
     const config = rig.physics;
     if (!config || !action.wind && Object.keys(action.channels).length === 0) return null;
-    const { chains, list } = chainsOf(rig);
+    const { chains, list } = chainsOf(rig), once = action.loop === false;
     const N = Math.round(config.hz * action.frames / action.fps), dt = action.frames / (action.fps * N);
     for (const c of list) {
       const n = c.line.length;
@@ -289,36 +295,46 @@
     }
     for (const c of list) {
       const n = c.line.length, stride = 2 * n, omega = 2 * Math.PI * c.hz, k = omega * omega, b = 2 * omega * c.damping;
-      for (let tick = 0; tick < (config.warmup + 1) * N; tick++) {
-        const i = tick % N, prev = (i + N - 1) % N, next = (i + 1) % N;
+      const keep = i => {
+        const gain = limiter(c, c.u);
+        for (let j = 2; j < stride; j++) c.table[i * stride + j] = c.u[j] * gain;
+        if (c.arc) curl(c, c.u, gain, c.table, c.path, i * stride, c.turns);
+      };
+      // 不循环时两头没有前后帧：按匀速往外推一格，开头不会凭空多一下加速
+      const near = (at, other, i, edge) => once && i === edge ? 2 * c.path[at] - c.path[other] : null;
+      for (let tick = 0; tick < (once ? N : (config.warmup + 1) * N); tick++) {
+        const i = tick % N, prev = once ? Math.max(i - 1, 0) : (i + N - 1) % N, next = once ? Math.min(i + 1, N - 1) : (i + 1) % N;
+        if (once) keep(i);  // 不循环时先记下这一刻（第 0 帧就是静止），再往下算
         for (let r = 1; r < n; r++) {
           const t = r / (n - 1), w = t * (1 - c.follow) + c.follow / (n - 1), base = i * stride + 2 * r;
           // 重力只作用于偏离静止线的挠角，原画里的静态下垂已经抵消。
           const slope = (c.path[base] - c.path[base - 2]) - (c.line[r][0] - c.line[r - 1][0]);
           for (let j = 0; j < 2; j++) {
-            const l = 2 * r + j, x = c.u[l], v = c.v[l], xp = c.path[prev * stride + l], xn = c.path[next * stride + l];
+            const l = 2 * r + j, x = c.u[l], v = c.v[l];
+            const xp = near(base + j, next * stride + l, i, 0) ?? c.path[prev * stride + l], xn = near(base + j, prev * stride + l, i, N - 1) ?? c.path[next * stride + l];
             const vel = (xn - xp) / (2 * dt), acc = (xn + xp - 2 * c.path[base + j]) / (dt * dt);
             const rest = c.u[l - 2] * c.follow + w * c.drive[i * 2 + j];
             const spring = k * (rest - x), drag = -c.air * (v + .28 * vel);
             const gravity = -c.gravity * (x - c.u[l - 2] + (j === 0 ? slope : 0));
             // 竖直方向突然停下时，卷曲的发束还会沿切向甩开。
             let input = c.inertia[j] * acc;
-            if (!j && c.coupling) input += c.coupling * (c.path[next * stride + l + 1] + c.path[prev * stride + l + 1] - 2 * c.path[base + 1]) / (dt * dt);
+            if (!j && c.coupling) {
+              const yp = near(base + 1, next * stride + l + 1, i, 0) ?? c.path[prev * stride + l + 1], yn = near(base + 1, prev * stride + l + 1, i, N - 1) ?? c.path[next * stride + l + 1];
+              input += c.coupling * (yn + yp - 2 * c.path[base + 1]) / (dt * dt);
+            }
             c.v[l] = v + dt * (spring - b * v + drag + gravity - w * input);
             c.u[l] = x + c.v[l] * dt;
           }
         }
-        if (tick < config.warmup * N) continue;
-        const gain = limiter(c, c.u);
-        for (let j = 2; j < stride; j++) c.table[i * stride + j] = c.u[j] * gain;
-        if (c.arc) curl(c, c.u, gain, c.table, c.path, i * stride, c.turns);
+        if (once || tick < config.warmup * N) continue;
+        keep(i);
       }
       delete c.path; delete c.drive;
     }
     function sampleAt(f) {
-      const u = f * N / action.frames, i = Math.floor(u) % N, t = u - Math.floor(u);
+      const u = f * N / action.frames, i = once ? Math.min(Math.floor(u), N - 1) : Math.floor(u) % N, t = once && i === N - 1 ? 0 : u - Math.floor(u);
       for (const c of list) {
-        const w = c.xy.length, lo = i * w, hi = (i + 1) % N * w;
+        const w = c.xy.length, lo = i * w, hi = (once ? Math.min(i + 1, N - 1) : (i + 1) % N) * w;
         if (c.arc) for (let j = 0; j < w * 2; j++) c.axes[j] = lerp(c.turns[lo * 2 + j], c.turns[hi * 2 + j], t);
         for (let j = 0; j < w; j++) c.xy[j] = lerp(c.table[lo + j], c.table[hi + j], t);
       }
@@ -665,6 +681,8 @@
     const [left, top, width, height] = character.stage;
     const normal = value => ({ fps: 24, frames: 1, channels: {}, ...value });
     let rig = character, action = normal(clip), ratio = options.pixelRatio;
+    // 算好的弹簧按传进来的动作对象记下，换回算过的动作不用再算；角色数据改了就作废
+    let source = clip, tables = new WeakMap(), fading = null;
     const choose = () => {
       if (options.renderer === 'software') return software(canvas, character.stage);
       const gpu = webgl(canvas, character.stage);
@@ -951,7 +969,8 @@
     }
 
     // 不循环的动作到头就停在最后一刻，不绕回第 0 帧
-    const frameOf = t => action.loop === false ? Math.min(action.frames * (1 - 1e-9), Math.max(0, t * action.fps)) : ((t * action.fps % action.frames) + action.frames) % action.frames;
+    const frameIn = (clip, t) => clip.loop === false ? Math.min(clip.frames * (1 - 1e-9), Math.max(0, t * clip.fps)) : ((t * clip.fps % clip.frames) + clip.frames) % clip.frames;
+    const frameOf = t => frameIn(action, t);
     function springsAt(f) {
       if (!table) return null;
       table.sample(f);
@@ -965,10 +984,52 @@
       backend.draw(mesh, count, f === null ? [sparks.back, 0] : burst(f, 'back'), f === null ? [sparks.front, 0] : burst(f, 'front'));
     }
 
+    /** 两组通道按 g 混合（0 是 a，1 是 b），没写的通道算 0。 */
+    function blend(a, b, g) {
+      const out = {};
+      for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        const x = a[k] || [], y = b[k] || [];
+        out[k] = Array.from({ length: Math.max(x.length, y.length) }, (_, i) => lerp(x[i] ?? 0, y[i] ?? 0, g));
+      }
+      return out;
+    }
+
+    /** 换动作的过渡：上一个动作接着往下播，通道和弹簧位移按时间从它混到新动作。过渡完就丢掉。 */
+    function crossfade(t, f, base, springs) {
+      if (fading.start === null) fading.start = t;
+      const w = (t - fading.start) / fading.length;
+      if (!(w >= 0 && w < 1)) { fading = null; return base; }
+      const g = w * w * (3 - 2 * w), h = frameIn(fading.action, fading.from + t - fading.start);
+      if (springs && fading.table) {
+        fading.table.sample(h);
+        let chains = fading.table.chains;
+        if (fading.table === table) {
+          // 同一个动作从头再播：两边用的是同一张表，刚取的是旧时刻，先抄一份，再把这一刻的取回来
+          const copy = fading.copy || (fading.copy = {});
+          for (const [id, c] of Object.entries(chains)) {
+            const kept = copy[id] || (copy[id] = { xy: new Float32Array(c.xy.length), axes: c.axes ? new Float32Array(c.axes.length) : null });
+            kept.xy.set(c.xy);
+            if (kept.axes && c.axes) kept.axes.set(c.axes);
+          }
+          table.sample(f);
+          chains = copy;
+        }
+        for (const [id, c] of Object.entries(springs)) {
+          const old = chains[id];
+          if (!old || old.xy.length !== c.xy.length) continue;
+          for (let j = 0; j < c.xy.length; j++) c.xy[j] = lerp(old.xy[j], c.xy[j], g);
+          if (c.arc && old.axes) for (let j = 0; j < c.axes.length; j++) c.axes[j] = lerp(old.axes[j], c.axes[j], g);
+        }
+      }
+      return blend(evaluate(fading.action, h), base, g);
+    }
+
     /** 动作在某一秒的画面，可以临时顶替几个通道的数值。弹簧沿用算好的那一圈，再加上姿势差带来的偏移。 */
     function at(t, overrides) {
-      const f = frameOf(t), base = evaluate(action, f);
-      let springs = springsAt(f), p = base;
+      const f = frameOf(t);
+      let springs = springsAt(f), base = evaluate(action, f);
+      if (fading) base = crossfade(t, f, base, springs);
+      let p = base;
       if (overrides && Object.keys(overrides).length) {
         p = { ...base, ...overrides };
         const after = settle(rig, setup.list, p);
@@ -1012,17 +1073,26 @@
 
     /** 弹簧结果是不是还停在改动之前，要等 refresh() 重算。 */
     let stale = false;
-    function springsChanged() { table = bake(rig, action); stale = false; prepareEffects(); }
+    function springsChanged() { table = bake(rig, action); tables.set(source, table); stale = false; prepareEffects(); }
     /** 旧的弹簧结果还能不能套在现在的折线上。 */
     const fits = () => !table || setup.list.every(c => !table.chains[c.a.spring] || table.chains[c.a.spring].line.length === c.line.length);
 
-    /** 换动作。弹簧要重算一整圈，大约 0.1 秒；springs 传 false 时先沿用旧结果，停手后再调 refresh()。 */
-    function setAction(next, { springs = true } = {}) {
-      const before = action;
-      action = normal(next);
-      if (!springs && table && before.frames === action.frames && before.fps === action.fps) { stale = true; prepareEffects(); }
+    /** 换动作。没算过的要重算一整圈弹簧，大约 0.1 秒；算过的（或用 prepare 预先算好的）直接用。
+     *  springs 传 false 时先沿用旧结果，停手后再调 refresh()。
+     *  fade 是过渡秒数：上一个动作从最后一次 seek 的时刻接着播，下一次 seek 起按时间混到新动作。 */
+    function setAction(next, { springs = true, fade = 0 } = {}) {
+      const before = action, beforeTable = table;
+      source = next; action = normal(next);
+      if (tables.has(next)) { table = tables.get(next); stale = false; prepareEffects(); }
+      else if (!springs && table && before.frames === action.frames && before.fps === action.fps) { stale = true; prepareEffects(); }
       else springsChanged();
-      redraw();
+      fading = fade > 0 ? { action: before, table: beforeTable, from: last, start: null, length: fade } : null;
+      if (!fading) redraw();  // 过渡从下一次 seek 的时刻算起，这里先不画，免得拿旧动作的时刻起算
+    }
+
+    /** 预先算好几个动作的弹簧，游戏里换动作时不卡。角色数据改了要重新调用。 */
+    function prepare(clips) {
+      for (const clip of clips) if (!tables.has(clip)) tables.set(clip, bake(rig, normal(clip)));
     }
 
     /** 换角色数据。只改显隐、透明度、次序、微调时马上生效；改了网格、骨架或贴图才重建。
@@ -1055,6 +1125,7 @@
         } else {
           if (textures) uploadAtlas();
           build();
+          tables = new WeakMap(); fading = null;
           if (springs || !fits()) springsChanged(); else stale = true;
           const used = new Set(next.parts.map(a => a.texture));
           for (const path of images.keys()) if (!used.has(path)) images.delete(path);
@@ -1158,10 +1229,11 @@
     seek(0);
     if (options.autoplay !== false) { origin = undefined; again = () => at(last); running = global.requestAnimationFrame(tick); }
     return {
-      seek, pose, probe, redraw, setAction, setCharacter, setPixelRatio, pick, geometry, chain, skeleton, destroy,
+      seek, pose, probe, redraw, setAction, prepare, setCharacter, setPixelRatio, pick, geometry, chain, skeleton, destroy,
       refresh() { springsChanged(); redraw(); },
       get renderer() { return backend.kind; },
       get stale() { return stale; },
+      get fading() { return fading !== null; },
     };
   }
 

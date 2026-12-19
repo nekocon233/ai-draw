@@ -18,6 +18,7 @@ from .config import (
 from .cutout import add_rmbg_arguments, run_rmbg
 from .errors import ApiError, CliError, EXIT_API, EXIT_AUTH, EXIT_OK
 from .gates import run_gate_cancel, run_gate_get, run_gate_list, run_gate_open, run_gate_submit, run_gate_wait
+from .live2d import add_live2d_commands
 from .generate import H3_DURATIONS, default_out, log, run_gen, run_post, run_round_get, run_video, run_wait, upload_file
 from .media import flatten, png_data_url, url_extension
 from .rounds import run_round_delete, run_round_list
@@ -387,6 +388,7 @@ def build_parser() -> argparse.ArgumentParser:
     job = commands.add_parser("job", help="任务日志").add_subparsers(dest="action", required=True)
     show = add(job, "show", run_job_show, "读取任务日志")
     show.add_argument("file")
+    add_live2d_commands(commands, add)
     return parser
 
 

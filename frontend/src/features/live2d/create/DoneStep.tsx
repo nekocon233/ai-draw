@@ -1,7 +1,9 @@
+import { useState } from 'react';
 import { Button, Image } from 'antd';
 import { CheckCircleFilled, CloseCircleFilled, EyeFilled } from '@ant-design/icons';
 import { useStudio } from '../store';
 import { agyName, type Fact, type JobDetail } from './plan';
+import ReviseDialog from './ReviseDialog';
 
 const ICON: Record<Fact['level'], React.ReactNode> = { ok: <CheckCircleFilled aria-label="通过" />, look: <EyeFilled aria-label="看一下" />, bad: <CloseCircleFilled aria-label="不合格" /> };
 const PICTURES: [string, string, string][] = [
@@ -17,6 +19,7 @@ const PICTURES: [string, string, string][] = [
 /** 做好了：自动检查的结果，和去编辑的入口。 */
 export default function DoneStep({ job }: { job: JobDetail }) {
   const report = job.report ?? {}, facts = report.facts ?? [], shots = report.images ?? {};
+  const [revising, setRevising] = useState(false), revisable = job.kind === 'create' && job.options.agent !== 'agy' && Boolean(job.project_id);
   return (
     <div className="l2d-create-main">
       <div className="l2d-create-scroll">
@@ -35,7 +38,12 @@ export default function DoneStep({ job }: { job: JobDetail }) {
         </section>
         {report.summary && <details className="l2d-plan-section l2d-briefing"><summary>AI 的制作说明</summary><pre>{report.summary}</pre></details>}
       </div>
-      <footer className="l2d-create-foot"><span>哪里不满意，都可以在编辑器里改</span><Button type="primary" disabled={!job.project_id} onClick={() => useStudio.getState().openStudio(job.project_id)}>打开编辑</Button></footer>
+      <footer className="l2d-create-foot">
+        <span>哪里不满意，可以在编辑器里改，也可以让做它的 AI 接着改</span>
+        {revisable && <Button onClick={() => setRevising(true)}>让 AI 接着改</Button>}
+        <Button type="primary" disabled={!job.project_id} onClick={() => useStudio.getState().openStudio(job.project_id)}>打开编辑</Button>
+      </footer>
+      {revising && <ReviseDialog jobId={job.job_id} onClose={() => setRevising(false)} />}
     </div>
   );
 }

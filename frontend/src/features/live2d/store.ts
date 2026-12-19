@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { absorbAction } from './absorb';
 import { live2dApi } from './api';
 import { clock } from './clock';
 import { useJobs, type Draft } from './create/jobStore';
@@ -47,6 +48,11 @@ interface StudioState {
   showProjects: () => void;
   adoptProject: (detail: ProjectDetail) => void;
   edit: (label: string, change: (document: StudioDocument) => StudioDocument, mergeKey?: string) => void;
+  /**
+   * AI 做好的新动作已经并进服务器上的工程（base 是并进去之前那一版）。打开着的正是那一版时，把新东西并进正在改的这一份，
+   * 接着用服务器的新版本号，没保存的改动照常存；中间别处还改过时只能提示冲突。返回是否收进来了。
+   */
+  absorbAction: (detail: ProjectDetail, base: number, actionId: string, label: string) => Promise<boolean>;
   /** 等过上传之后再改：这期间换了工程就不写，返回 false。 */
   editIn: (projectId: string, label: string, change: (document: StudioDocument) => StudioDocument) => boolean;
   undo: () => void;
@@ -160,6 +166,21 @@ export const useStudio = create<StudioState>((set, get) => {
     edit: (label, change, mergeKey) => {
       const history = get().history;
       if (history) changed(record(history, change(history.present), label, mergeKey ?? null));
+    },
+    absorbAction: async (detail, base, actionId, label) => {
+      while (saving) await saving; // 正在存的那一次先有结果：它可能就是并进去之前的那一版
+      const { project, history, saveState } = get();
+      if (!project || !history || project.project_id !== detail.project_id) return false;
+      if (project.revision !== base) {
+        set({ saveState: 'conflict' });
+        return false;
+      }
+      window.clearTimeout(timer);
+      const clean = saveState === 'saved', next = record(history, absorbAction(history.present, detail.document, actionId), `AI 做的新动作“${label}”`, null);
+      clock.set({ time: 0, values: {} });
+      set({ history: next, overrides: {}, project: { ...project, revision: detail.revision, part_count: detail.part_count, updated_at: detail.updated_at }, saveState: clean ? 'saved' : 'dirty' });
+      if (!clean) schedule();
+      return true;
     },
     editIn: (projectId, label, change) => {
       if (get().project?.project_id !== projectId) return false;

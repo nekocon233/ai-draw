@@ -1,6 +1,7 @@
 """从图片新建 Live2D 工程的任务：状态流转、制作服务的在线状态和文件。
 
 流程是 列清单 → 用户改清单 → 拆层和补画 → 用户看图层 → 剪件、绑骨、做待机 → 工程。
+给做好的角色加动作（kind 为 action）是 写分镜 → 用户改 → 画姿势图（需要时）→ 用户看 → 排动作 → 并进原来的工程。
 列清单在后端做；拆层和制作由主机上的制作服务（tools/live2d_worker）用同一个账号的访问令牌来领，所以后端重启不影响它手上的活。
 """
 import hashlib
@@ -18,7 +19,7 @@ from PIL import Image, ImageOps
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from server.live2d.planner import ENGINES, EXTRAS, PlanError, missing_text, normalize_plan
+from server.live2d.planner import ENGINES, EXTRAS, PlanError, describe, missing_text, normalize_action_plan, normalize_plan
 from server.live2d.store import ROOT, ProjectError, decode_png
 from server.models import Live2DJob
 from utils.file_storage import get_file_storage
@@ -30,6 +31,7 @@ AGENTS = ("astra", "agy")
 MAX_CREDITS = 3000
 EFFORTS = ("max", "xhigh", "high")  # Astra 的思考强度；没选时由制作服务决定，默认 max
 AGY_MODELS = ("neon", "opus")  # 由 agy 制作时用哪个模型；没选时由制作服务决定，默认 neon
+VIEWS = ("front", "side")  # front：正面或四分之三侧面；side：横版游戏用的正侧面（朝右），之后加走、跑、跳
 MIN_EDGE, MAX_EDGE = 640, 1280
 MAX_OPEN_JOBS = 12
 # 制作服务每 25 秒左右来问一次有没有活，忙的时候每几秒报一次进度
@@ -132,6 +134,7 @@ def summary(job: Live2DJob) -> dict:
         "progress": job.progress or {}, "stopping": bool(job.stop_requested), "source_image": base + job.source_file,
         "started_at": stamp(job.started_at), "created_at": stamp(job.created_at), "updated_at": stamp(job.updated_at),
         **({"part": (job.options or {}).get("part")} if job.kind == "redraw" else {}),
+        **({"action": (job.report or {}).get("action")} if job.kind == "action" else {}),  # 做好以后加进工程的动作编号
     }
 
 
@@ -141,7 +144,7 @@ def detail(job: Live2DJob) -> dict:
 
 
 def clean_options(value: Optional[dict], previous: Optional[dict] = None) -> dict:
-    """用户能改的选项：拆层方式、由谁制作、思考强度、agy 用哪个模型、余额上限、对动作的要求。"""
+    """用户能改的选项：拆层方式、由谁制作、思考强度、agy 用哪个模型、余额上限、对动作的要求、正面还是侧面。"""
     value, options = value or {}, dict(previous or {})
     if value.get("mode") in MODES:
         options["mode"] = value["mode"]
@@ -155,6 +158,8 @@ def clean_options(value: Optional[dict], previous: Optional[dict] = None) -> dic
         options["credits"] = min(MAX_CREDITS, max(0, value["credits"]))
     if isinstance(value.get("wish"), str):
         options["wish"] = value["wish"].strip()[:600]
+    if value.get("view") in VIEWS:
+        options["view"] = value["view"]
     return {"mode": "mixed", "agent": "astra", "credits": 0, "wish": "", **options}
 
 
@@ -164,10 +169,10 @@ def edit(job: Live2DJob, *, name: Optional[str] = None, plan: Any = None, option
         job.name = name.strip()[:80]
     if plan is not None:
         try:
-            fresh = normalize_plan(plan, draft=True)
+            fresh = normalize_action_plan(plan, draft=True) if job.kind == "action" else normalize_plan(plan, draft=True)
         except PlanError as error:
             raise ProjectError(str(error)) from error
-        job.layers, job.plan = follow_order(job.layers, job.plan, fresh), fresh
+        job.layers, job.plan = (job.layers if job.kind == "action" else follow_order(job.layers, job.plan, fresh)), fresh
     if options is not None:
         job.options = clean_options(options, job.options)
 
@@ -189,37 +194,77 @@ def require_review(job: Live2DJob) -> None:
 
 
 def rest_stage(job: Live2DJob) -> str:
-    """停下来以后回到哪一步给用户看。"""
-    return "redraw" if job.kind == "redraw" else "split" if job.layers and job.layers.get("layers") else "plan"
+    """停下来以后回到哪一步给用户看。加动作的任务画过姿势图或表情图就是 split。"""
+    if job.kind == "redraw":
+        return "redraw"
+    drawn = (job.layers or {}).get("extras" if job.kind == "action" else "layers")
+    return "split" if drawn and any(item.get("file") for item in drawn) else "plan"
+
+
+def drawn_extras(job: Live2DJob) -> set[str]:
+    return {item["id"] for item in (job.layers or {}).get("extras") or [] if item.get("file")}
 
 
 def queue(job: Live2DJob, stage: str, *, only: Optional[Iterable[str]] = None, notes: Optional[dict] = None) -> None:
     """交给制作服务。only 是这次要重画的几张，不写就画还缺的。"""
     require_review(job)
-    if job.kind == "create":
+    if job.kind in ("create", "action"):
         if not job.plan:
-            raise ProjectError("还没有清单")
+            raise ProjectError("还没有清单" if job.kind == "create" else "还没有分镜")
         problem = missing_text(job.plan)
         if problem:
             raise ProjectError(problem)
-        job.plan = normalize_plan(job.plan)
-        if stage == "build" and rest_stage(job) != "split":
+        job.plan = normalize_action_plan(job.plan) if job.kind == "action" else normalize_plan(job.plan)
+        if job.kind == "create" and stage == "build" and rest_stage(job) != "split":
             raise ProjectError("先拆好图层再制作")
+        if job.kind == "action" and stage == "build":
+            waiting = [item for key in EXTRAS for item in job.plan[key] if item["use"] and item["id"] not in drawn_extras(job)]
+            if waiting:
+                raise ProjectError(f"先画好{describe(waiting)}，或者在分镜里不用它们")
         ids = {item["id"] for key in ("images", *EXTRAS) for item in job.plan[key]}
         chosen = [item for item in dict.fromkeys(only or []) if item in ids]
         if only is not None and not chosen:
             raise ProjectError("清单里没有要重画的图")
         job.options = {**clean_options(None, job.options), "only": chosen or None, "notes": {key: str(text).strip()[:300] for key, text in (notes or {}).items() if key in ids and str(text).strip()}}
         if stage == "build":
-            job.layers = {**job.layers, "preview": None}
+            job.layers = {**(job.layers or {}), "preview": None}
     job.status, job.stage, job.error, job.stop_requested = "queued", stage, None, False
     job.progress = {"text": "等制作服务接手"}
     job.started_at = job.heartbeat_at = None
 
 
+def revise(job: Live2DJob, prompt: str, *, name: str = "", credits: int = 0) -> None:
+    """让做过这个角色的同一个对话接着改，交付时另存成新工程，原来的工程不动。
+
+    要说的话、净用时和已花的余额放进 options["revise"]，制作服务据此接上原来的对话（只认第一次，重启后不会再说一遍）。
+    credits 是这次最多再花多少余额。清单和图层改过就接不上，由制作服务报错，不会从头重做。
+    """
+    text = prompt.strip()
+    if job.kind != "create" or job.status != "done" or not job.project_id:
+        raise ProjectError("只有做好的角色才能接着改", status_code=409)
+    if (job.options or {}).get("agent") == "agy":
+        raise ProjectError("agy 做的角色暂时不能接着改")
+    if not text:
+        raise ProjectError("请写下要改什么")
+    report = job.report or {}
+    spent = float(report.get("credits") or 0)
+    request = {"id": uuid.uuid4().hex[:12], "prompt": text[:4000], "minutes": float(report.get("minutes") or 0), "stalled": float(report.get("stalled") or 0), "credits": spent}
+    if name.strip():
+        job.name = name.strip()[:80]
+    job.options = {**clean_options(None, job.options), "credits": min(MAX_CREDITS, round(spent + max(0, credits))), "revise": request}
+    queue(job, "build")
+
+
+def finish_revise(job: Live2DJob) -> None:
+    """接着改结束（交了、停了或失败），去掉这次的请求，下次开始制作时不再接着改。"""
+    if (job.options or {}).get("revise"):
+        job.options = {key: value for key, value in job.options.items() if key != "revise"}
+
+
 def stop(job: Live2DJob) -> None:
     if job.status == "queued":
         settle(job, "已停止")
+        finish_revise(job)
     elif job.status == "running":
         job.stop_requested = True
     else:
@@ -296,5 +341,5 @@ def discard(db: Session, found: Iterable[Live2DJob]) -> None:
 
 
 def forget_project(db: Session, user_id: int, project_id: str) -> None:
-    """工程删掉时，它还没处理的重画也一起删。正在画的那个，制作服务下次报进度就知道了。"""
-    discard(db, db.query(Live2DJob).filter(Live2DJob.user_id == user_id, Live2DJob.project_id == project_id, Live2DJob.kind == "redraw"))
+    """工程删掉时，它的重画和加动作的任务也一起删。正在做的那个，制作服务下次报进度就知道了。"""
+    discard(db, db.query(Live2DJob).filter(Live2DJob.user_id == user_id, Live2DJob.project_id == project_id, Live2DJob.kind.in_(["redraw", "action"])))

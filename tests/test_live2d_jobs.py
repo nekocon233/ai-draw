@@ -10,10 +10,12 @@ from PIL import Image
 
 from agent_bridge_support import add_round
 from server.database import get_db
-from server.live2d import jobs, store
-from server.live2d.planner import EXAMPLE, PlanError, make_plan, normalize_plan, parse_reply
+import zipfile
+
+from server.live2d import additions, jobs, store
+from server.live2d.planner import ACTION_EXAMPLE, EXAMPLE, PlanError, action_rig, make_action_plan, make_plan, normalize_action_plan, normalize_plan, parse_action_reply, parse_reply
 from server.models import Live2DJob
-from test_live2d import Live2DCase, bundle, png
+from test_live2d import Live2DCase, bundle, character, png
 from utils.llm import LLMServiceUnavailable
 
 
@@ -47,6 +49,25 @@ class PlannerTests(unittest.TestCase):
             with self.assertRaises(PlanError):
                 normalize_plan(value)
 
+    def test_side_plans_do_not_request_two_eyes_or_exclude_profile_motion(self):
+        prompts = []
+        def complete(prompt, *, system, **options):
+            prompts.append((prompt, system))
+            return json.dumps(EXAMPLE if len(prompts) <= 2 else ACTION_EXAMPLE)
+
+        model = SimpleNamespace(complete=complete)
+        make_plan("image", model=model, view="side")
+        make_plan("image", model=model)
+        make_action_plan("image", "rig", "走路", model, side=True)
+        make_action_plan("image", "rig", "攻击", model)
+        self.assertNotIn("两只完全空白", "".join(prompts[0]))
+        self.assertIn("那一只眼睛", prompts[0][1])
+        self.assertIn("两只完全空白", prompts[1][1])
+        self.assertNotIn("正面或四分之三侧面", prompts[2][1])
+        self.assertIn("同侧的腿反向摆", prompts[2][1])
+        self.assertNotIn("takeoff", prompts[3][1])
+        self.assertIn("正面或四分之三侧面", prompts[3][1])
+
     def test_reply_is_found_inside_other_text_and_retried_once(self):
         text = '好的：\n```json\n' + json.dumps(EXAMPLE, ensure_ascii=False) + '\n```'
         self.assertEqual(parse_reply(text)['name'], '狐耳忍者')
@@ -61,6 +82,81 @@ class PlannerTests(unittest.TestCase):
             make_plan('data:image/png;base64,AA==', '', broken)
 
 
+def action_package(action_id='attack', parts=None, controls=None, **more):
+    """制作服务交来的动作包：一个出拳动作，加一件拳头和一个换拳头的滑块。"""
+    parts = parts if parts is not None else [{'id': 'fist', 'label': '拳头', 'texture': 'textures/fist.png', 'rect': [40, 30, 8, 6], 'z': 3, 'mesh': [4, 3], 'bind': 'head', 'opacity': ['punchOn', .5, .51]}]
+    field = {'label': '换拳头', 'min': 0, 'max': 1, 'unit': '比例', 'default': 0}
+    adds = {'parts': parts, 'controls': controls if controls is not None else {'punchOn': {'label': '换拳头', 'fields': [field]}, 'faceX': {'label': '脸转向右', 'fields': [{'min': -25, 'max': 12}]}},
+            'panels': [{'id': 'pose', 'label': '姿势', 'fields': [['punchOn', 0]]}], 'groups': [{'id': 'hand', 'label': '手', 'parts': ['fist']}], 'stage': [-8, -20, 100, 80], **more}
+    action = {'id': action_id, 'label': '挥拳', 'fps': 24, 'frames': 26, 'loop': False, 'channels': {'faceX': [[0, 0], [10, 8], [26, 0]], 'punchOn': [[0, 0], [8, 1], [20, 1], [26, 0]]}, 'events': [[9, 'hit']], 'ease': {'faceX': [[10, 'in']]}}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr('action.json', json.dumps(action, ensure_ascii=False))
+        archive.writestr('additions.json', json.dumps(adds, ensure_ascii=False))
+        for part in parts:
+            archive.writestr(part['texture'], png(tuple(part['rect'][2:])))
+    return buffer.getvalue()
+
+
+class ActionPlanTests(unittest.TestCase):
+    def test_example_survives_and_junk_is_kept_in_range(self):
+        plan = normalize_action_plan(ACTION_EXAMPLE)
+        self.assertEqual((plan['id'], plan['loop'], plan['seconds'], plan['images'], plan['hints']), ('attack', False, 1.1, [], []))
+        self.assertEqual([item['id'] for item in plan['poses']], ['punch'])
+        messy = normalize_action_plan({'id': '攻击 Attack!', 'seconds': 99, 'loop': 'yes', 'events': [{'time': 50, 'name': 'hit'}, {'name': ''}, 'x'],
+                                       'poses': [{'title': f'图{index}', 'ask': '只改……'} for index in range(6)], 'story': [{'time': '0～1 秒', 'text': '挥'}]})
+        self.assertEqual((messy['id'], messy['seconds'], messy['loop'], messy['events'], len(messy['poses'])), ('attack', 20.0, False, [{'time': 20.0, 'name': 'hit'}], 3))
+        self.assertEqual(normalize_action_plan({'id': '攻击'})['id'], 'action')
+        with self.assertRaises(PlanError):
+            parse_action_reply('{"story": []}')
+
+    def test_the_planner_sees_the_sliders_and_the_actions(self):
+        text = action_rig({'character': character(), 'actions': [{'id': 'idle', 'label': '待机', 'fps': 24, 'frames': 48}]})
+        self.assertIn('faceX「脸转向右」：脸转向右-12～12°', text)
+        self.assertIn('待机（2.0 秒，循环）', text)
+
+
+class ActionMergeTests(unittest.TestCase):
+    def document(self):
+        return {'character': character(), 'actions': [{'id': 'idle', 'label': '待机', 'fps': 24, 'frames': 48, 'loop': True, 'channels': {}}], 'active': 'idle'}
+
+    def test_only_new_things_are_added_and_ranges_only_widen(self):
+        package = additions.read_package(action_package())
+        merged, name = additions.merge(self.document(), package, {'textures/fist.png': ('textures/fist-0123456789.png', (8, 6))})
+        rig = merged['character']
+        self.assertEqual((name, merged['active'], [item['id'] for item in merged['actions']]), ('attack', 'attack', ['idle', 'attack']))
+        self.assertEqual(rig['parts'][-1]['texture'], 'textures/fist-0123456789.png')
+        self.assertEqual((rig['controls']['faceX']['fields'][0]['min'], rig['controls']['faceX']['fields'][0]['max'], rig['controls']['faceX']['label']), (-25, 12, '脸转向右'))
+        self.assertEqual((rig['panels'][0]['fields'][-1], rig['groups'][-1]['id'], rig['stage']), (['punchOn', 0], 'hand', [-8, -20, 100, 92]))  # 画布取并集
+        self.assertEqual(store.check_document(merged)['active'], 'attack')
+        self.assertEqual(additions.free_action_id('attack', {'idle', 'attack'}), 'attack-2')
+        self.assertEqual(additions.free_action_id('../x', set()), 'action')
+
+    def test_an_old_part_gains_a_switch_only_on_a_new_slider(self):
+        stored = {'textures/fist.png': ('textures/fist-0123456789.png', (8, 6))}
+        package = additions.read_package(action_package(patches=[{'id': 'head', 'opacity': ['punchOn', .51, .5]}]))
+        merged, _ = additions.merge(self.document(), package, stored)
+        self.assertEqual(next(part for part in merged['character']['parts'] if part['id'] == 'head')['opacity'], ['punchOn', .51, .5])
+        self.assertEqual(store.check_document(merged)['active'], 'attack')
+        for patches in ([{'id': 'head', 'opacity': ['punchOn', .5, .51]}], [{'id': 'head', 'opacity': ['faceX', .51, .5]}], [{'id': 'nobody', 'opacity': ['punchOn', .51, .5]}]):
+            with self.subTest(patches=patches), self.assertRaises(store.ProjectError):
+                additions.merge(self.document(), additions.read_package(action_package(patches=patches)), stored)
+        taken = self.document()
+        taken['character']['parts'][1]['opacity'] = ['faceX', 20, 30]
+        with self.assertRaises(store.ProjectError):
+            additions.merge(taken, package, stored)
+
+    def test_clashing_ids_and_wrong_sizes_are_refused(self):
+        clash = additions.read_package(action_package(parts=[{'id': 'head', 'label': '头', 'texture': 'textures/h.png', 'rect': [0, 0, 4, 4], 'z': 1, 'mesh': [4, 4], 'bind': 'head'}]))
+        with self.assertRaises(store.ProjectError):
+            additions.merge(self.document(), clash, {'textures/h.png': ('textures/h-0123456789.png', (4, 4))})
+        package = additions.read_package(action_package())
+        with self.assertRaises(store.ProjectError):
+            additions.merge(self.document(), package, {'textures/fist.png': ('textures/fist-0123456789.png', (9, 6))})
+        with self.assertRaises(store.ProjectError):
+            additions.read_package(b'not a zip')
+
+
 class Live2DJobTests(Live2DCase):
     routers = ('live2d', 'live2d_jobs')
 
@@ -72,9 +168,12 @@ class Live2DJobTests(Live2DCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.plan = normalize_plan(EXAMPLE)
-        planner = patch('server.api.live2d_jobs.make_plan', side_effect=lambda image, wish='': json.loads(json.dumps(self.plan)))
+        planner = patch('server.api.live2d_jobs.make_plan', side_effect=lambda image, wish='', view='front': json.loads(json.dumps(self.plan)))
         self.make_plan = planner.start()
         self.addCleanup(planner.stop)
+        acting = patch('server.api.live2d_jobs.make_action_plan', side_effect=lambda image, rig, wish, side=False: normalize_action_plan(ACTION_EXAMPLE))
+        self.make_action_plan = acting.start()
+        self.addCleanup(acting.stop)
 
     def post(self, path, body=None, **options):
         return self.client.post(f'/api/live2d{path}', json=body, **options)
@@ -151,7 +250,7 @@ class Live2DJobTests(Live2DCase):
         self.make_plan.side_effect = RuntimeError('别的错')
         self.post(f'/jobs/{job_id}/plan', {'wish': ''})
         self.assertIn('重新列一次', self.get(f'/jobs/{job_id}')['error'])
-        self.make_plan.side_effect = lambda image, wish='': self.plan
+        self.make_plan.side_effect = lambda image, wish='', view='front': self.plan
         self.post(f'/jobs/{job_id}/plan', {'wish': '转圈'})
         job = self.get(f'/jobs/{job_id}')
         self.assertEqual((job['status'], job['error'], job['options']['wish']), ('review', None, '转圈'))
@@ -226,7 +325,7 @@ class Live2DJobTests(Live2DCase):
     def test_a_job_deleted_while_planning_leaves_nothing_behind(self):
         deleted = []
 
-        def planning(folder, source, wish, cutout):  # 抠背景要一会儿，用户这时把任务删了，抠好的图之后才写进去
+        def planning(folder, source, wish, cutout, view='front'):  # 抠背景要一会儿，用户这时把任务删了，抠好的图之后才写进去
             with self.sessions() as db:
                 db.query(Live2DJob).filter_by(job_id=folder.name).delete()
                 db.commit()
@@ -311,6 +410,36 @@ class Live2DJobTests(Live2DCase):
         again = self.client.post(f'/api/live2d/worker/jobs/{job_id}/project', files={'file': ('a.zip', bundle())}, data={'report': '{}'}).json()['project_id']
         self.assertEqual((again != done['project_id'], self.get(f'/projects/{again}')['name'], self.get(f"/projects/{done['project_id']}")['name']), (True, '狐耳忍者 2', '狐耳忍者'))
 
+    def test_a_finished_character_can_be_revised_once_by_the_same_conversation(self):
+        job_id = self.create()
+        self.assertEqual(self.post(f'/jobs/{job_id}/revise', {'prompt': '放大范围'}).status_code, 503)  # 制作服务不在线
+        self.split(job_id)
+        self.assertEqual(self.post(f'/jobs/{job_id}/revise', {'prompt': '放大范围'}).status_code, 409)  # 还没做好
+        self.post(f'/jobs/{job_id}/start', {'stage': 'build', 'options': {'agent': 'astra', 'credits': 100}})
+        self.claim(['build'])
+        report = {'minutes': 54, 'stalled': 3, 'credits': 182.4}
+        first = self.client.post(f'/api/live2d/worker/jobs/{job_id}/project', files={'file': ('a.zip', bundle())}, data={'report': json.dumps(report)}).json()['project_id']
+        self.assertEqual(self.post(f'/jobs/{job_id}/revise', {'prompt': '  '}).status_code, 422)
+        self.assertEqual(self.post(f'/jobs/{job_id}/revise', {'prompt': 'x', 'credits': 99999}).status_code, 422)
+        job = self.post(f'/jobs/{job_id}/revise', {'prompt': '  转头放到 ±20°  ', 'name': '狐耳忍者·大幅度', 'credits': 300}).json()
+        self.assertEqual((job['status'], job['stage'], job['name']), ('queued', 'build', '狐耳忍者·大幅度'))
+        options = self.claim(['build'])['options']
+        revise = options['revise']
+        self.assertEqual((options['credits'], revise['prompt'], revise['minutes'], revise['stalled'], revise['credits'], len(revise['id'])), (482, '转头放到 ±20°', 54, 3, 182.4, 12))
+        second = self.client.post(f'/api/live2d/worker/jobs/{job_id}/project', files={'file': ('a.zip', bundle())}, data={'report': '{}'}).json()['project_id']
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['status'], job['project_id'], 'revise' in job['options']), ('done', second, False))
+        self.assertEqual((self.get(f'/projects/{first}')['name'], self.get(f'/projects/{second}')['name']), ('狐耳忍者', '狐耳忍者·大幅度'))
+        # 停下或做不成时也去掉这次请求，之后照常开始的制作不会接着改
+        self.post(f'/jobs/{job_id}/revise', {'prompt': '再改改'})
+        self.assertEqual(self.post(f'/jobs/{job_id}/stop').json()['status'], 'review')
+        self.assertNotIn('revise', self.get(f'/jobs/{job_id}')['options'])
+        with self.sessions() as db:
+            row = db.query(Live2DJob).filter_by(job_id=job_id).one()
+            row.status, row.options = 'done', {**row.options, 'agent': 'agy'}
+            db.commit()
+        self.assertEqual(self.post(f'/jobs/{job_id}/revise', {'prompt': '改改'}).status_code, 422)
+
     def test_own_layers_must_match_the_picture(self):
         job_id = self.create()
         self.split(job_id)
@@ -342,6 +471,81 @@ class Live2DJobTests(Live2DCase):
         self.assertEqual((self.get(f'/jobs/{again}')['status'], self.get(f'/jobs/{again}')['error']), ('failed', '没有画出来'))
         self.assertEqual(self.client.delete(f'/api/live2d/projects/{project}').status_code, 200)
         self.assertFalse(self.folder(job_id).exists() or self.folder(again).exists())  # 工程删了，没处理的重画也不用留
+
+    def test_an_action_is_planned_drawn_built_and_merged_into_the_project(self):
+        project = self.upload(bundle(extra={'source.png': picture()})).json()['project_id']
+        self.assertEqual(self.post('/projects/nothing/actions', {'wish': '出拳'}).status_code, 404)
+        job_id = self.post(f'/projects/{project}/actions', {'wish': '挥拳攻击', 'options': {'effort': 'high', 'credits': 50}}).json()['job_id']
+        job = self.get(f'/jobs/{job_id}')
+        self.assertEqual((job['kind'], job['status'], job['stage'], job['name'], job['project_id'], job['plan']['id']), ('action', 'review', 'plan', '挥拳攻击', project, 'attack'))
+        self.assertEqual((job['options']['wish'], job['options']['effort'], job['options']['credits']), ('挥拳攻击', 'high', 50))
+        self.assertIn('faceX「脸转向右」', self.make_action_plan.call_args.args[1])
+        self.assertEqual(self.get('/jobs')['jobs'], [])  # 不混进“新建中”的列表
+        self.assertEqual([item['job_id'] for item in self.get(f'/jobs?project_id={project}')['actions']], [job_id])
+        # 分镜能改，按动作的规则整理；要画的姿势图没画之前不能开始排动作
+        edited = self.client.put(f'/api/live2d/jobs/{job_id}', json={'plan': {**job['plan'], 'seconds': 0.9, 'images': [{'title': 'x'}]}}).json()['plan']
+        self.assertEqual((edited['seconds'], edited['images']), (0.9, []))
+        self.claim()
+        refused = self.post(f'/jobs/{job_id}/start', {'stage': 'build'})
+        self.assertEqual(refused.status_code, 422)
+        self.assertIn('向前出拳', refused.json()['detail'])
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'split'}).status_code, 200)
+        self.assertEqual(self.claim(['split'])['job_id'], job_id)
+        file = self.client.post(f'/api/live2d/worker/jobs/{job_id}/files', files={'file': ('x.png', png((768, 1024)))}, data={'path': 'extras/punch.png'}).json()['file']
+        self.post(f'/worker/jobs/{job_id}/release', {'layers': {'extras': [{'id': 'punch', 'kind': 'pose', 'title': '向前出拳', 'engine': 'nanobanana', 'file': file, 'check': {'ok': True}}]}})
+        self.assertEqual((self.get(f'/jobs/{job_id}')['status'], self.get(f'/jobs/{job_id}')['stage']), ('review', 'split'))
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'build'}).status_code, 200)
+        claimed = self.claim(['build'])
+        self.assertEqual((claimed['kind'], claimed['project_id'], claimed['options']['effort']), ('action', project, 'high'))
+        # 制作期间用户又改了工程：交上来的只加新东西，用户的改动留着
+        detail = self.get(f'/projects/{project}')
+        renamed = {**detail['document'], 'character': {**detail['document']['character'], 'parts': [{**part, 'label': '大头'} if part['id'] == 'head' else part for part in detail['document']['character']['parts']]}}
+        self.assertEqual(self.client.put(f'/api/live2d/projects/{project}', json={'revision': detail['revision'], 'document': renamed}).status_code, 200)
+        url = f'/api/live2d/worker/jobs/{job_id}/action'
+        clash = self.client.post(url, files={'file': ('a.zip', action_package(parts=[{'id': 'head', 'label': '头', 'texture': 'textures/h.png', 'rect': [0, 0, 4, 4], 'z': 1, 'mesh': [4, 4], 'bind': 'head'}]))}, data={'report': '{}'})
+        self.assertEqual((clash.status_code, self.get(f'/jobs/{job_id}')['status'], self.get(f'/projects/{project}')['revision']), (422, 'running', 2))
+        done = self.client.post(url, files={'file': ('a.zip', action_package())}, data={'report': json.dumps({'minutes': 21})})
+        self.assertEqual(done.json(), {'action': 'attack', 'revision': 3})
+        job, after = self.get(f'/jobs/{job_id}'), self.get(f'/projects/{project}')
+        self.assertEqual((job['status'], job['report'], job['action']), ('done', {'minutes': 21, 'action': 'attack', 'revision': [2, 3]}, 'attack'))
+        rig = after['document']['character']
+        self.assertEqual((after['revision'], after['document']['active'], [item['id'] for item in after['document']['actions']]), (3, 'attack', ['idle', 'attack']))
+        self.assertEqual(([part['label'] for part in rig['parts'] if part['id'] == 'head'], rig['parts'][-1]['id'], after['part_count']), (['大头'], 'fist', 4))
+        self.assertTrue((self.storage.upload_dir / 'live2d' / '1' / project / rig['parts'][-1]['texture']).is_file())
+        self.assertEqual(after['document']['actions'][1]['events'], [[9, 'hit']])
+        # 再做一版：编号重了就加 -2
+        self.assertEqual(self.post(f'/jobs/{job_id}/start', {'stage': 'build'}).status_code, 200)
+        self.claim(['build'])
+        self.assertEqual(self.client.post(url, files={'file': ('a.zip', action_package(parts=[], controls={}))}, data={'report': '{}'}).json()['action'], 'attack-2')
+        # 工程删了，加动作的任务也一起删
+        self.assertEqual(self.client.delete(f'/api/live2d/projects/{project}').status_code, 200)
+        self.assertFalse(self.folder(job_id).exists())
+        self.assertEqual(self.client.get(f'/api/live2d/jobs/{job_id}').status_code, 404)
+
+    def test_a_side_view_character_is_planned_and_acted_as_one(self):
+        job_id = self.create(wish='', view='side')
+        self.assertEqual((self.get(f'/jobs/{job_id}')['options']['view'], self.make_plan.call_args.kwargs['view']), ('side', 'side'))
+        self.assertEqual(self.get(f"/jobs/{self.create()}")['options']['view'], 'front')
+        self.assertEqual(self.client.post('/api/live2d/jobs', files={'file': ('a.png', picture(), 'image/png')}, data={'view': 'top'}).status_code, 422)
+        # 侧面角色（character.facing）加动作时，写分镜的人知道它是横版的
+        side = {**character(), 'facing': 'right'}
+        project = self.upload(bundle(rig=side, extra={'source.png': picture()})).json()['project_id']
+        self.post(f'/projects/{project}/actions', {'wish': '走路'})
+        self.assertTrue(self.make_action_plan.call_args.kwargs['side'])
+        front = self.upload(bundle(extra={'source.png': picture()})).json()['project_id']
+        self.post(f'/projects/{front}/actions', {'wish': '攻击'})
+        self.assertFalse(self.make_action_plan.call_args.kwargs['side'])
+
+    def test_an_action_plan_can_be_rewritten_and_needs_a_project_picture(self):
+        bare = self.upload(bundle()).json()['project_id']
+        self.assertEqual(self.post(f'/projects/{bare}/actions', {'wish': '点头'}).status_code, 422)
+        project = self.upload(bundle(extra={'source.png': picture()})).json()['project_id']
+        job_id = self.post(f'/projects/{project}/actions', {'wish': '点头', 'name': '点点头'}).json()['job_id']
+        self.assertEqual(self.get(f'/jobs/{job_id}')['name'], '点点头')  # 自己起的名字不被分镜换掉
+        replanned = self.post(f'/jobs/{job_id}/plan', {'wish': '用力点两下头'}).json()
+        self.assertEqual(replanned['status'], 'planning')
+        self.assertEqual((self.get(f'/jobs/{job_id}')['status'], self.make_action_plan.call_args.args[2]), ('review', '用力点两下头'))
+        self.assertEqual(self.client.post(f'/api/live2d/worker/jobs/{job_id}/action', files={'file': ('a.zip', action_package())}).status_code, 409)  # 没在做的任务交不了
 
     def test_jobs_and_workers_stay_within_one_account(self):
         job_id = self.create()

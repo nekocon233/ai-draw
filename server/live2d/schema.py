@@ -29,6 +29,8 @@ ACTION_NAME = re.compile(r"[A-Za-z0-9_-]{1,60}")
 COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 BONE_KINDS = {"pin", "span", "ik", "orient", "local"}
 EYE_ROLES = {"window", "upper", "lower", "joy"}
+EASE_MODES = ("in", "out", "both")  # 缓入、缓出、两头都缓
+FACINGS = ("right", "left")  # 侧面角色画的朝向
 
 
 def _is_number(value: Any) -> bool:
@@ -122,6 +124,9 @@ def _check_character(c: Checker, data: dict) -> None:
         c.add("stage", "宽和高应在 1～4096")
     if data.get("atlas") is not None and data["atlas"] not in (512, 1024, 2048, 4096, 8192):
         c.add("atlas", "只能是 512、1024、2048、4096 或 8192")
+    # 侧面角色画的是朝哪边；游戏要往另一边走时水平翻转。正面和四分之三侧面的角色不写
+    if data.get("facing") is not None and data["facing"] not in FACINGS:
+        c.add("facing", "只能是 right 或 left")
 
     controls = data.get("controls")
     sizes: dict[str, int] = {}
@@ -389,6 +394,16 @@ def _check_panels(c: Checker, data: dict, sizes: dict[str, int], parts: set) -> 
         c.text(panel.get("label"), f"{where}.label")
         for value in c.items(panel.get("fields"), f"{where}.fields", list, 200):
             field(value, f"{where}.fields")
+    for name, preset in c.items(data.get("expressions", {}), "expressions", dict, 60):
+        where = f"expressions.{name}"
+        if not c.identifier(name, where) or not isinstance(preset, dict):
+            continue
+        c.text(preset.get("label"), f"{where}.label", 30)
+        for channel, values in c.items(preset.get("values"), f"{where}.values", dict, MAX_CHANNELS, 1):
+            if channel not in sizes:
+                c.add(f"{where}.values", f"controls 里没有通道 {channel}")
+            else:
+                c.numbers(values, f"{where}.values.{channel}", 1, sizes[channel])
     for index, handle in enumerate(c.items(data.get("handles", []), "handles", list, 100)):
         where = f"handles[{index}]"
         if not isinstance(handle, dict) or not c.text(handle.get("label"), f"{where}.label"):
@@ -435,6 +450,26 @@ def _check_action(c: Checker, action: dict, character: dict, where: str) -> None
     for term in c.items(action.get("wind") or [], f"{where}.wind", list, 12):
         if c.numbers(term, f"{where}.wind", 3) and term[1] != int(term[1]):
             c.add(f"{where}.wind", "每圈次数要是整数，否则接不上")
+    # 走、跑这类原地循环：一圈下来角色往前走了多少像素（角色坐标）。游戏按 travel ÷ 时长 的速度移动角色，支撑脚才不打滑
+    if action.get("travel") is not None:
+        c.number(action["travel"], f"{where}.travel", 0, 20000)
+    # 动作事件：游戏运行时播到那一帧发出 event（攻击命中、脚步声之类）
+    for index, event in enumerate(c.items(action.get("events") or [], f"{where}.events", list, 60)):
+        if not (isinstance(event, list) and len(event) == 2 and _is_number(event[0]) and 0 <= event[0] <= frames and isinstance(event[1], str) and 0 < len(event[1]) <= 40):
+            c.add(f"{where}.events[{index}]", "应该写成 [帧号, 名字]，帧号在 0 到 frames 之间，名字 1～40 个字")
+    # 缓入缓出：{通道: [[帧号, "in" | "out" | "both"], …]}，帧号要对上这个通道已有的关键帧
+    channels = action.get("channels") if isinstance(action.get("channels"), dict) else {}
+    for name, marks in c.items(action.get("ease") or {}, f"{where}.ease", dict, MAX_CHANNELS):
+        rows = channels.get(name)
+        keys = {row[0] for row in rows if isinstance(row, list) and row and _is_number(row[0])} if isinstance(rows, list) else set()
+        if not keys:
+            c.add(f"{where}.ease.{name}", "只能给关键帧表的通道设缓动")
+            continue
+        for index, mark in enumerate(c.items(marks, f"{where}.ease.{name}", list, MAX_KEYS)):
+            if not (isinstance(mark, list) and len(mark) == 2 and _is_number(mark[0]) and mark[1] in EASE_MODES):
+                c.add(f"{where}.ease.{name}[{index}]", "应该写成 [帧号, \"in\" | \"out\" | \"both\"]")
+            elif mark[0] not in keys:
+                c.add(f"{where}.ease.{name}[{index}]", "帧号要对上这个通道已有的关键帧")
     bones = {b.get("id") for b in character.get("bones", []) if isinstance(b, dict)}
     for index, effect in enumerate(c.items(action.get("effects") or [], f"{where}.effects", list, 60)):
         at = f"{where}.effects[{index}]"

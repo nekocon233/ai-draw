@@ -104,6 +104,23 @@ class Live2DSchemaTests(unittest.TestCase):
                 damage(data)
                 self.assertTrue(any(expected in problem for problem in check_character(data)), check_character(data))
 
+    def test_expression_presets_name_real_channels(self):
+        data = character()
+        data['expressions'] = {'smile': {'label': '微笑', 'values': {'faceX': [4], 'hip': [1, -2]}}}
+        self.assertEqual(check_character(data), [])
+        cases = {
+            '没有通道 blush': {'smile': {'label': '微笑', 'values': {'blush': [1]}}},
+            '应该是 1～2 个数字': {'smile': {'label': '微笑', 'values': {'hip': [1, 2, 3]}}},
+            '编号只能用': {'1st': {'label': '一', 'values': {'faceX': [1]}}},
+            '应该是 1～30 个字': {'smile': {'label': '', 'values': {'faceX': [1]}}},
+            '应该有 1～200 项': {'smile': {'label': '空', 'values': {}}},
+        }
+        for expected, presets in cases.items():
+            with self.subTest(expected):
+                data = character()
+                data['expressions'] = presets
+                self.assertTrue(any(expected in problem for problem in check_character(data)), check_character(data))
+
     def test_hostile_types_are_reported_not_raised(self):
         for path in (('parts',), ('bones',), ('controls',), ('physics',), ('stage',), ('groups',), ('volumes',), ('eyes',), ('mouth',), ('handles',)):
             for value in (None, 3, 'x', [], {}, [[]], [{}], [{'id': []}], {'a': []}, [{'id': {}, 'parts': 4}], float('nan')):
@@ -125,6 +142,27 @@ class Live2DSchemaTests(unittest.TestCase):
         moved = action()
         moved['channels']['faceX'][1][1] = float('inf')
         self.assertTrue(check_action(moved, character()))
+
+    def test_action_events_are_frame_and_name_pairs(self):
+        self.assertEqual(check_action({**action(), 'events': [[0, 'start'], [12, '命中']]}, character()), [])
+        for events in ([[99, 'late']], [[3]], [['3', 'x']], [[3, '']], 'hit'):
+            with self.subTest(events=events):
+                self.assertTrue(check_action({**action(), 'events': events}, character()))
+
+    def test_ease_marks_sit_on_existing_keyframes(self):
+        keyed = {**action(), 'channels': {'faceX': [[0, 0], [12, 5], [48, 0]], 'hip': {'waves': [[[1, 2, 0]]]}}}
+        self.assertEqual(check_action({**keyed, 'ease': {'faceX': [[12, 'in'], [0, 'both']]}}, character()), [])
+        for ease in ({'faceX': [[13, 'in']]}, {'faceX': [[12, 'fast']]}, {'faceX': [[12]]}, {'hip': [[0, 'in']]}, {'nothing': [[0, 'in']]}, {'faceX': 'in'}):
+            with self.subTest(ease=ease):
+                self.assertTrue(check_action({**keyed, 'ease': ease}, character()))
+
+    def test_side_characters_name_their_facing_and_cycles_their_travel(self):
+        self.assertEqual(check_character({**character(), 'facing': 'right'}), [])
+        self.assertTrue(check_character({**character(), 'facing': 'up'}))
+        self.assertEqual(check_action({**action(), 'travel': 180.5}, character()), [])
+        for travel in (-3, 'far', 99999):
+            with self.subTest(travel=travel):
+                self.assertTrue(check_action({**action(), 'travel': travel}, character()))
 
     def test_keyframes_must_run_forward_and_stay_inside(self):
         for rows, expected in (([[0, 0], [0, 1]], '从小到大'), ([[2, 0], [4, 1]], '第 0 帧'), ([[0, 0], [99, 0]], '超过了总帧数'), ([[0, 0, 0]], '每行应该是')):

@@ -118,10 +118,17 @@ class Quota:
         return True
 
     def take(self, limits: dict, percent: str, resets: str) -> None:
+        """没写百分比的窗口不动原来的数：账户刚重置、或等额度时会有这样的一行，当成 0 的话，下一次读数会整段算成新用掉的。"""
         primary, secondary, credits = (limits.get(key) or {} for key in ("primary", "secondary", "credits"))
-        self.used, self.resets_at = float(primary.get(percent) or 0), float(primary.get(resets) or 0)
-        self.week, self.week_resets_at = float(secondary.get(percent) or 0), float(secondary.get(resets) or 0)
+        if primary.get(percent) is not None:
+            self.used, self.resets_at = float(primary[percent]), float(primary.get(resets) or 0)
+        if secondary.get(percent) is not None:
+            self.week, self.week_resets_at = float(secondary[percent]), float(secondary.get(resets) or 0)
         self.balance = float(credits["balance"]) if credits.get("balance") is not None else self.balance
+
+    def spending(self) -> bool:
+        """订阅的额度用完了，这时才花余额。余额在额度没用完时变少，是账户里别的事（例如重置了额度），不算这次花的。"""
+        return self.used >= 100 or self.week >= 100
 
     def used_up(self, window: float = WINDOW_LIMIT, week: float = WEEK_LIMIT) -> bool:
         now = self.now()
@@ -232,6 +239,7 @@ class Run:
     reply: str = ""
     cut_short: str = ""  # 没有做完就停了的原因；交出去的是最近一次完整的版本
     prompt: str = ""  # 让它接着改已经交过的那一版时，要对它说的话；说过就清掉
+    revise: str = ""  # 网页上「让 AI 接着改」那次请求的编号；同一次请求在制作服务重启后不再说一遍
     made: bool = False  # 这一轮 AI 已经说做完了，等着检查和挑毛病
     request: str = ""  # 正在照着改的那张单子；中途断了要再说一遍
     rounds: int = 0  # 交回去改过几轮
@@ -399,6 +407,7 @@ def run_codex(session: Session, prompt: str, pictures: list[Path], allowance: fl
     events = Tail(session.log / "events.jsonl", os.path.getsize(session.log / "events.jsonl") if (session.log / "events.jsonl").is_file() else 0)
     live = live_quota()
     quota, opening, spent = live or last_quota() or Quota(), live and live.balance, run.credits
+    balance = opening  # 上一次读到的余额
     seen = (quota.used, quota.week) if live else None
     resumed = bool(run.thread)  # 接着原来的对话做时，记录里前面那些是以前的
     record: Optional[Tail] = None
@@ -408,7 +417,7 @@ def run_codex(session: Session, prompt: str, pictures: list[Path], allowance: fl
         return quota.used_up() and run.credits >= allowance
 
     def each() -> bool:
-        nonlocal record, opening, problem, seen
+        nonlocal record, opening, problem, seen, balance
         for line in events.lines():
             try:
                 event = json.loads(line)
@@ -442,8 +451,11 @@ def run_codex(session: Session, prompt: str, pictures: list[Path], allowance: fl
             if not quota.read(line):
                 continue
             if quota.balance is not None:
+                if balance is not None and opening is not None and quota.balance < balance and not quota.spending():
+                    opening -= balance - quota.balance  # 额度没用完时余额变少，不是这次花的
                 opening = quota.balance if opening is None else max(opening, quota.balance)
                 run.credits = spent + opening - quota.balance
+                balance = quota.balance
             if seen:  # 中途恢复或重置时数字会变小，只累计涨的部分
                 run.window, run.week = run.window + max(0, quota.used - seen[0]), run.week + max(0, quota.week - seen[1])
             seen = (quota.used, quota.week)
@@ -657,7 +669,7 @@ def ask(task: Task, run: Run, folder: Path, prompt: str, pictures: list[Path], s
         after = meter()
         if before and after:
             run.window, run.week = run.window + max(0, after.used - before.used), run.week + max(0, after.week - before.week)
-            if before.balance is not None and after.balance is not None:
+            if before.balance is not None and after.balance is not None and after.spending():  # 额度中途恢复或在账户里重置时，余额的变化不是这次问话花的
                 run.credits += max(0.0, before.balance - after.balance)
         run.save()
 

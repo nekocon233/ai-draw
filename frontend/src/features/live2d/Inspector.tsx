@@ -1,20 +1,39 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Tooltip } from 'antd';
-import { RightOutlined } from '@ant-design/icons';
+import { ColumnWidthOutlined, RightOutlined } from '@ant-design/icons';
 import { clock } from './clock';
-import { channelValues, clampTo, decimalsOf, fixed, panelModels, stepOf, type FieldModel } from './document';
+import { channelValues, clampTo, decimalsOf, fieldKey, fixed, panelModels, stepOf, widerThan, type FieldModel } from './document';
+import ExpressionBar from './ExpressionBar';
 import KeysTab from './KeysTab';
 import PartTab from './PartTab';
+import RangeDialog from './RangeDialog';
 import { UndoIcon } from './icons';
 import { addKeys } from './actions';
-import { useDocument, useStudio } from './store';
+import { loadOriginal, useDocument, useStudio } from './store';
 import type { Character, Part } from './types';
 
 /** 数值在滑块上的位置，0～1。 */
 const ratio = (field: FieldModel, value: number) => ((clampTo(value, field) - field.min) / (field.max - field.min)).toFixed(4);
 
+/** 工程最初版本里每个滑块的范围，也就是制作时验收过的。取不到时为空，不标黄。 */
+function useVerifiedRanges(): Record<string, [number, number]> {
+  const projectId = useStudio(state => state.project?.project_id);
+  const [ranges, setRanges] = useState<{ id?: string; ranges: Record<string, [number, number]> }>({ ranges: {} });
+  useEffect(() => {
+    if (!projectId) return;
+    let alive = true;
+    loadOriginal().then(original => {
+      const found: Record<string, [number, number]> = {};
+      for (const [channel, control] of Object.entries(original.character.controls)) control.fields.forEach((field, index) => { found[fieldKey(channel, index)] = [field.min, field.max]; });
+      if (alive) setRanges({ id: projectId, ranges: found });
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [projectId]);
+  return ranges.id === projectId ? ranges.ranges : {};
+}
+
 /** 一行滑块。播放时数值每帧都变，所以直接改输入框，不走 React 重渲染。 */
-function ParamRow({ field, character }: { field: FieldModel; character: Character }) {
+function ParamRow({ field, character, verified, onRange }: { field: FieldModel; character: Character; verified?: [number, number]; onRange: (field: FieldModel) => void }) {
   const slider = useRef<HTMLInputElement>(null), box = useRef<HTMLInputElement>(null), id = useId();
   const active = useStudio(state => state.field?.[0] === field.channel && state.field[1] === field.index);
   const held = useStudio(state => field.channel in state.overrides);
@@ -35,12 +54,19 @@ function ParamRow({ field, character }: { field: FieldModel; character: Characte
     setField([field.channel, field.index]);
     setOverride(field.channel, values);
   };
-  const origin = field.default ?? 0, range = field.unit && field.unit !== '比例' ? `${field.min}～${field.max} ${field.unit}` : `${field.min}～${field.max}`;
+  const origin = field.default ?? 0, unit = field.unit && field.unit !== '比例' ? ` ${field.unit}` : '';
+  const range = `${field.min}～${field.max}${unit}`, wide = widerThan(field, verified);
+  const beyond = wide ? `，超出了制作时验过的 ${verified![0]}～${verified![1]}${unit}` : '';
   return (
     <div className={`l2d-param ${active ? 'is-active' : ''} ${held ? 'is-held' : ''}`}>
-      <Tooltip title={`${field.title}：${range}${held ? '，还没写进动作，双击恢复' : ''}`} mouseEnterDelay={.6}>
-        <label htmlFor={id} onClick={() => setField([field.channel, field.index])} onDoubleClick={() => clearOverrides(field.channel)}>{field.title}</label>
-      </Tooltip>
+      <div className="l2d-param-head">
+        <Tooltip title={`${field.title}：${range}${beyond}${held ? '，还没写进动作，双击恢复' : ''}`} mouseEnterDelay={.6}>
+          <label htmlFor={id} onClick={() => setField([field.channel, field.index])} onDoubleClick={() => clearOverrides(field.channel)}>{field.title}</label>
+        </Tooltip>
+        <Tooltip title={wide ? `范围 ${range}${beyond}` : `调整范围（${range}）`} mouseEnterDelay={.4}>
+          <button type="button" className={`l2d-param-range ${wide ? 'is-wide' : ''}`} aria-label={`调整“${field.title}”的范围`} onClick={() => onRange(field)}><ColumnWidthOutlined aria-hidden="true" /></button>
+        </Tooltip>
+      </div>
       <input
         ref={slider} id={id} type="range" className="l2d-range" min={field.min} max={field.max} step={step} defaultValue={origin}
         style={{ '--l2d-from': ratio(field, origin) } as React.CSSProperties}
@@ -62,6 +88,7 @@ function ParamsTab({ character }: { character: Character }) {
   const held = useStudio(state => Object.keys(state.overrides).length);
   const setOverride = useStudio(state => state.setOverride), clearOverrides = useStudio(state => state.clearOverrides);
   const [closed, setClosed] = useState<ReadonlySet<string>>(() => new Set(['more']));
+  const verified = useVerifiedRanges(), [ranging, setRanging] = useState<FieldModel | null>(null);
   const toRest = () => Object.entries(character.controls).forEach(([channel, control]) => {
     if (!control.dynamicOnly) setOverride(channel, control.fields.map(field => field.default ?? 0));
   });
@@ -73,6 +100,7 @@ function ParamsTab({ character }: { character: Character }) {
           ? <button type="button" className="l2d-link" onClick={() => clearOverrides()}>跟随动作</button>
           : <button type="button" className="l2d-link" onClick={toRest}><UndoIcon aria-hidden="true" /> 原图姿势</button>}
       </div>
+      <ExpressionBar character={character} />
       <div className="l2d-scroll">
         {panels.map(panel => {
           const open = !closed.has(panel.id);
@@ -85,12 +113,16 @@ function ParamsTab({ character }: { character: Character }) {
               })}>
                 <span>{panel.label}</span><RightOutlined className={`l2d-chevron ${open ? 'is-open' : ''}`} aria-hidden="true" />
               </button>
-              {open && panel.fields.map(field => <ParamRow key={`${field.channel}.${field.index}`} field={field} character={character} />)}
+              {open && panel.fields.map(field => {
+                const key = fieldKey(field.channel, field.index);
+                return <ParamRow key={key} field={field} character={character} verified={verified[key]} onRange={setRanging} />;
+              })}
             </section>
           );
         })}
       </div>
       <KeyButton character={character} />
+      {ranging && <RangeDialog field={ranging} verified={verified[fieldKey(ranging.channel, ranging.index)]} onClose={() => setRanging(null)} />}
     </>
   );
 }

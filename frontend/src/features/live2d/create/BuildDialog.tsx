@@ -1,13 +1,7 @@
 import { useState } from 'react';
 import { InputNumber, Modal, Segmented } from 'antd';
 import { useJobs } from './jobStore';
-import { EFFORTS, quotaText, type Effort, type JobDetail } from './plan';
-
-const CREDITS_KEY = 'live2d-credits', DEFAULT_CREDITS = 500;
-const remembered = (): number => {
-  const value = Number(localStorage.getItem(CREDITS_KEY) ?? DEFAULT_CREDITS);
-  return Number.isFinite(value) ? Math.min(3000, Math.max(0, Math.round(value))) : DEFAULT_CREDITS;
-};
+import { CREDITS_KEY, DEFAULT_CREDITS, EFFORTS, quotaText, rememberedCredits as remembered, type Effort, type JobDetail } from './plan';
 
 /** 开始制作前确认：谁来做、做多细、额度用完怎么办。 */
 export default function BuildDialog({ job, bad, onClose }: { job: JobDetail; bad: number; onClose: () => void }) {

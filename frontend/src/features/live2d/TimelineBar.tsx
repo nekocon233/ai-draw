@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { Select, Tooltip } from 'antd';
-import { CaretRightFilled, PauseOutlined, RetweetOutlined, StepBackwardOutlined, StepForwardOutlined } from '@ant-design/icons';
+import { CaretRightFilled, FlagOutlined, PauseOutlined, RetweetOutlined, RobotOutlined, StepBackwardOutlined, StepForwardOutlined, TableOutlined } from '@ant-design/icons';
 import ActionMenu from './ActionMenu';
-import { dragKey } from './actions';
+import { changeKeys, dragKey } from './actions';
 import { clock } from './clock';
+import { useJobs } from './create/jobStore';
+import { actionOpen, actionStatusText } from './create/plan';
 import { fieldModel, findAction, panelModels } from './document';
+import DopeSheet from './DopeSheet';
 import { MeshPlayer } from './engine';
+import EventDialog from './EventDialog';
 import { newGesture } from './history';
 import { currentAction, useDocument, useStudio } from './store';
-import { durationOf, formatSeconds, frameAt, isRows, keyFrames, neighbourKey, rulerStep } from './timeline';
+import { durationOf, easeOf, formatSeconds, frameAt, isRows, keyFrames, neighbourKey, rulerStep, updateEvent } from './timeline';
 import type { FieldRef } from './types';
 
 const SPEEDS = [.25, .5, 1, 1.5, 2].map(value => ({ value, label: `${value}×` }));
@@ -22,7 +26,10 @@ export default function TimelineBar() {
   const picked = useStudio(state => state.field), playing = useStudio(state => state.playing), speed = useStudio(state => state.speed), loop = useStudio(state => state.loop);
   const { setPlaying, setSpeed, setLoop, setActive } = useStudio.getState();
   const track = useRef<HTMLDivElement>(null), curve = useRef<HTMLCanvasElement>(null), head = useRef<HTMLDivElement>(null), readout = useRef<HTMLSpanElement>(null);
-  const [width, setWidth] = useState(0);
+  const [width, setWidth] = useState(0), [sheet, setSheet] = useState(false);
+  // 给这个工程加动作、还没做完或等你看的 AI 任务，最近的一个
+  const pending = useJobs(state => state.actions.find(actionOpen));
+  const [eventDialog, setEventDialog] = useState<{ frame: number; index?: number; name?: string } | null>(null);
   const action = studio ? findAction(studio.actions, studio.active) : null, character = studio?.character;
   const duration = action ? durationOf(action) : 1;
   // 没点过滑块时，先显示姿势里第一个有动作的参数
@@ -54,7 +61,8 @@ export default function TimelineBar() {
       const span = model.max - model.min || 1, y = (value: number) => height - 8 - (Math.min(model.max, Math.max(model.min, value)) - model.min) / span * (height - 16);
       const points = Array.from({ length: Math.ceil(inner / 2) + 1 }, (_, i) => {
         const x = Math.min(inner, i * 2), frame = x / inner * action.frames;
-        const value = channel === undefined ? 0 : MeshPlayer.evaluate({ frames: action.frames, channels: { [field[0]]: channel } }, Math.min(frame, action.frames - 1e-4))[field[0]][field[1]] ?? 0;
+        const ease = action.ease?.[field[0]] ? { [field[0]]: action.ease[field[0]] } : undefined;
+        const value = channel === undefined ? 0 : MeshPlayer.evaluate({ frames: action.frames, channels: { [field[0]]: channel }, ease }, Math.min(frame, action.frames - 1e-4))[field[0]][field[1]] ?? 0;
         return [PAD + x, y(value)];
       });
       const accent = tone(canvas, '--l2d-accent');
@@ -104,6 +112,25 @@ export default function TimelineBar() {
       if (!moved) seek((rowsNow()[index]?.[0] ?? 0) / action.fps);
     };
   };
+  /** 拖动事件旗子；只点一下就跳到那一帧，双击改名或删除。 */
+  const dragEvent = (event: PointerEvent<HTMLElement>, index: number) => {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    const target = event.currentTarget, rect = track.current!.getBoundingClientRect(), from = event.clientX, gesture = newGesture();
+    let moved = false;
+    target.setPointerCapture(event.pointerId);
+    target.onpointermove = move => {
+      if (!moved && Math.abs(move.clientX - from) < 3) return;
+      moved = true;
+      const frame = Math.round((move.clientX - rect.left - PAD) / inner * action.frames);
+      changeKeys('移动事件', item => updateEvent(item, index, { frame }), gesture);
+      seek(Math.min(action.frames, Math.max(0, frame)) / action.fps);
+    };
+    target.onpointerup = target.onpointercancel = () => {
+      target.onpointermove = target.onpointerup = target.onpointercancel = null;
+      if (!moved) seek((currentAction()?.events?.[index]?.[0] ?? 0) / action.fps);
+    };
+  };
   const jump = (direction: 1 | -1) => {
     const target = neighbourKey(marks.length ? marks : keyFrames(action), frameAt(action, clock.get().time), direction);
     if (target !== null) seek(target / action.fps);
@@ -116,7 +143,7 @@ export default function TimelineBar() {
   const step = rulerStep(duration, inner), ticks = Array.from({ length: Math.floor(duration / step + 1e-6) + 1 }, (_, index) => index * step);
 
   return (
-    <section className="l2d-timeline" aria-label="时间轴">
+    <section className={`l2d-timeline${sheet ? ' has-sheet' : ''}`} aria-label="时间轴">
       <div className="l2d-transport">
         <div className="l2d-transport-group">
           <Tooltip title="上一个关键帧"><button type="button" className="l2d-icon-button" aria-label="上一个关键帧" onClick={() => jump(-1)}><StepBackwardOutlined /></button></Tooltip>
@@ -126,10 +153,14 @@ export default function TimelineBar() {
           <Tooltip title="下一个关键帧"><button type="button" className="l2d-icon-button" aria-label="下一个关键帧" onClick={() => jump(1)}><StepForwardOutlined /></button></Tooltip>
           <span className="l2d-time"><span ref={readout}>00.00</span> / {formatSeconds(duration)}</span>
         </div>
-        <span className="l2d-curve-name" title={model?.title}>{model?.title ?? '这个动作还没有关键帧'}</span>
+        {pending
+          ? <button type="button" className={`l2d-ai-chip${pending.status === 'review' ? ' is-waiting' : ''}`} onClick={() => useJobs.getState().viewAction(pending.job_id)} title="打开这个 AI 任务"><RobotOutlined aria-hidden="true" /><strong>{pending.name}</strong><span>{actionStatusText(pending)}</span></button>
+          : <span className="l2d-curve-name" title={model?.title}>{model?.title ?? '这个动作还没有关键帧'}</span>}
         <div className="l2d-transport-group">
           <Select size="small" className="l2d-action-select" aria-label="动作" value={action.id} popupMatchSelectWidth={false} onChange={setActive} options={studio.actions.map(item => ({ value: item.id, label: item.label }))} />
           <ActionMenu action={action} count={studio.actions.length} />
+          <Tooltip title="在播放头处加事件（游戏里的命中、脚步声）"><button type="button" className="l2d-icon-button" aria-label="加事件" onClick={() => setEventDialog({ frame: Math.round(frameAt(action, clock.get().time)) })}><FlagOutlined /></button></Tooltip>
+          <Tooltip title="关键帧总表"><button type="button" className="l2d-icon-button" aria-label="关键帧总表" aria-pressed={sheet} onClick={() => setSheet(!sheet)}><TableOutlined /></button></Tooltip>
           <Select size="small" className="l2d-speed-select" aria-label="播放速度" value={speed} onChange={setSpeed} options={SPEEDS} />
           <Tooltip title="循环播放"><button type="button" className="l2d-icon-button" aria-label="循环播放" aria-pressed={loop} onClick={() => setLoop(!loop)}><RetweetOutlined /></button></Tooltip>
         </div>
@@ -140,15 +171,27 @@ export default function TimelineBar() {
         onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) scrub(event); }}
         onKeyDown={onKeyDown}
       >
+        {action.events?.length ? (
+          <div className="l2d-events" aria-label="动作事件">
+            {action.events.map(([frame, name], index) => (
+              <button
+                key={`${index}-${name}`} type="button" className="l2d-event" style={{ left: at(frame) }} title={`${name}：${(frame / action.fps).toFixed(2)} 秒。拖动挪位置，双击改名或删除`}
+                onPointerDown={event => dragEvent(event, index)} onDoubleClick={() => setEventDialog({ frame, index, name })}
+              ><FlagOutlined aria-hidden="true" /><span>{name}</span></button>
+            ))}
+          </div>
+        ) : null}
         <div className="l2d-curve">
           <canvas ref={curve} aria-hidden="true" />
-          {marks.map((frame, index) => <i key={index} className={`l2d-mark ${index === 0 || frame === action.frames ? 'is-fixed' : ''}`} style={{ left: at(frame) }} onPointerDown={event => dragMark(event, index)} />)}
+          {marks.map((frame, index) => <i key={index} className={`l2d-mark ${index === 0 || frame === action.frames ? 'is-fixed' : ''} ${field && easeOf(action, field[0], frame) ? 'is-eased' : ''}`} style={{ left: at(frame) }} onPointerDown={event => dragMark(event, index)} />)}
         </div>
         <div className="l2d-ruler" aria-hidden="true">
           {ticks.map(time => <span key={time} style={{ left: at(time * action.fps) }}>{Number(time.toFixed(2))}s</span>)}
         </div>
         <div ref={head} className="l2d-playhead" aria-hidden="true" />
       </div>
+      {sheet && character && <DopeSheet action={action} character={character} />}
+      {eventDialog && <EventDialog {...eventDialog} fps={action.fps} onClose={() => setEventDialog(null)} />}
     </section>
   );
 }

@@ -1,5 +1,5 @@
 /** 时间轴上的纯计算：关键帧读写、曲线取样。改动都返回新对象，原数据不动。 */
-import type { Action, Channel, KeyRows } from './types';
+import type { Action, ActionEvent, Channel, EaseMode, KeyRows, Values } from './types';
 
 export const isRows = (channel: Channel | undefined): channel is KeyRows => Array.isArray(channel);
 /** 取值用的帧号：循环动作绕回开头，不循环的停在最后一刻。和引擎的规则一致。 */
@@ -58,6 +58,45 @@ function tieEnds(rows: KeyRows, before: KeyRows, frames: number, changed: number
 
 const withChannel = (action: Action, name: string, rows: KeyRows): Action => ({ ...action, channels: { ...action.channels, [name]: rows } });
 
+// ---------------------------------------------------------------- 缓动
+/** 这个通道里某一帧的缓动，没标是 null。 */
+export const easeOf = (action: Action, name: string, frame: number): EaseMode | null => action.ease?.[name]?.find(([at]) => at === frame)?.[1] ?? null;
+
+/** 换掉一个通道的缓动标记。空了就去掉这个通道，全空了去掉 ease 字段，存下来的数据保持干净。 */
+function withEase(action: Action, name: string, marks: [number, EaseMode][]): Action {
+  const ease = { ...action.ease };
+  if (marks.length) ease[name] = [...marks].sort((a, b) => a[0] - b[0]);
+  else delete ease[name];
+  if (Object.keys(ease).length) return { ...action, ease };
+  if (!action.ease) return action;
+  const copy = { ...action };
+  delete copy.ease;
+  return copy;
+}
+
+/** 标上或去掉某个关键帧的缓动。帧上没有关键帧时不改。 */
+export function setEase(action: Action, name: string, frame: number, mode: EaseMode | null): Action {
+  const channel = action.channels[name];
+  if (!isRows(channel) || !channel.some(row => row[0] === frame) || easeOf(action, name, frame) === mode) return action;
+  const others = (action.ease?.[name] ?? []).filter(([at]) => at !== frame);
+  return withEase(action, name, mode ? [...others, [frame, mode]] : others);
+}
+
+/** 切换一侧：缓入和缓出可以都开（两头都缓）。 */
+export function toggleEase(action: Action, name: string, frame: number, side: 'in' | 'out'): Action {
+  const now = easeOf(action, name, frame), other = side === 'in' ? 'out' : 'in';
+  const has = now === side || now === 'both', keeps = now === other || now === 'both';
+  return setEase(action, name, frame, has ? (keeps ? other : null) : (keeps ? 'both' : side));
+}
+
+/** 关键帧挪了、删了以后，缓动标记跟着挪、跟着删。map 返回新帧号，null 表示这一帧没了。 */
+function followEase(action: Action, name: string, map: (frame: number) => number | null): Action {
+  const marks = action.ease?.[name];
+  if (!marks) return action;
+  const kept = marks.flatMap(([at, mode]) => { const next = map(at); return next === null ? [] : [[next, mode] as [number, EaseMode]]; });
+  return withEase(action, name, kept);
+}
+
 /** 波形通道转成关键帧：每圈取 24 个点以内，够还原原来的起伏。 */
 export function wavesToRows(action: Action, name: string, fields: number, sample: (frame: number) => number[]): KeyRows {
   const channel = action.channels[name];
@@ -91,9 +130,9 @@ export function removeKey(action: Action, name: string, frame: number): Action {
   if (rows.every(row => row.slice(1).every(value => value === 0))) {
     const channels = { ...action.channels };
     delete channels[name];
-    return { ...action, channels };
+    return followEase({ ...action, channels }, name, () => null);
   }
-  return withChannel(action, name, rows);
+  return followEase(withChannel(action, name, rows), name, at => at === frame ? null : at);
 }
 
 /** 把一个关键帧挪到别的时间，不能越过前后两个，首尾不动。 */
@@ -105,7 +144,7 @@ export function moveKey(action: Action, name: string, frame: number, target: num
   const before = channel[index - 1][0], after = channel[index + 1]?.[0] ?? action.frames + .5; // 后面没有了也不能超过总帧数，否则存不了
   const at = Math.min(after - .5, Math.max(before + .5, Math.round(target * 2) / 2));
   if (at === frame || at <= before || at >= after) return action;
-  return withChannel(action, name, channel.map((row, position) => position === index ? [at, ...row.slice(1)] : row));
+  return followEase(withChannel(action, name, channel.map((row, position) => position === index ? [at, ...row.slice(1)] : row)), name, value => value === frame ? at : value);
 }
 
 /** 把一个关键帧复制到另一帧。 */
@@ -122,4 +161,107 @@ export function setKeyValue(action: Action, name: string, frame: number, index: 
   while (values.length <= index) values.push(0);
   values[index] = value;
   return setKey(action, name, frame, values);
+}
+
+// ---------------------------------------------------------------- 所有通道一起
+/** 有关键帧表的通道，按动作里的顺序。波形通道没有关键帧，不在这里。 */
+export const keyedChannels = (action: Action): string[] => Object.keys(action.channels).filter(name => isRows(action.channels[name]));
+
+/** 把各通道在 frame 处的关键帧一起挪到 target：不越过任何一个通道里的前后关键帧，首尾不动。 */
+export function moveColumn(action: Action, frame: number, target: number): Action {
+  if (frame === 0 || frame === action.frames) return action;
+  const names = keyedChannels(action).filter(name => (action.channels[name] as KeyRows).some(row => row[0] === frame));
+  if (!names.length) return action;
+  let low = 0, high = action.frames + .5;
+  for (const name of names) {
+    const rows = action.channels[name] as KeyRows, index = rows.findIndex(row => row[0] === frame);
+    if (index < 1 || (index >= rows.length - 1 && action.loop !== false)) return action;
+    low = Math.max(low, rows[index - 1][0]);
+    high = Math.min(high, rows[index + 1]?.[0] ?? action.frames + .5);
+  }
+  const at = Math.min(high - .5, Math.max(low + .5, Math.round(target * 2) / 2));
+  if (at === frame || at <= low || at >= high) return action;
+  return names.reduce((next, name) => moveKey(next, name, frame, at), action);
+}
+
+/** 删掉各通道在 frame 处的关键帧（首尾不删）。 */
+export const removeColumn = (action: Action, frame: number): Action =>
+  keyedChannels(action).reduce((next, name) => removeKey(next, name, frame), action);
+
+// ---------------------------------------------------------------- 事件
+/** 加一个事件，帧号取整、收在动作里；同一帧已有同名的就不加。 */
+export function addEvent(action: Action, frame: number, name: string): Action {
+  const at = Math.min(action.frames, Math.max(0, Math.round(frame))), label = name.trim().slice(0, 40), events = action.events ?? [];
+  if (!label || events.some(([when, what]) => when === at && what === label)) return action;
+  return { ...action, events: [...events, [at, label]] };
+}
+
+/** 改第 index 个事件；name 为空字符串时不改名字。 */
+export function updateEvent(action: Action, index: number, change: { frame?: number; name?: string }): Action {
+  const events = action.events ?? [], event = events[index];
+  if (!event) return action;
+  const at = change.frame === undefined ? event[0] : Math.min(action.frames, Math.max(0, Math.round(change.frame)));
+  const label = change.name?.trim().slice(0, 40) || event[1];
+  if (at === event[0] && label === event[1]) return action;
+  return { ...action, events: events.map((item, position): ActionEvent => position === index ? [at, label] : item) };
+}
+
+export function removeEvent(action: Action, index: number): Action {
+  const events = action.events ?? [];
+  if (!events[index]) return action;
+  const rest = events.filter((_, position) => position !== index);
+  if (rest.length) return { ...action, events: rest };
+  const copy = { ...action };
+  delete copy.events;
+  return copy;
+}
+
+// ---------------------------------------------------------------- 时长和帧率
+export interface Timing { seconds: number; fps: number; loop: boolean; stretch: boolean }
+
+/**
+ * 改时长、帧率、循环。stretch 时关键帧、缓动、事件和特效按时间等比拉伸，整段动作变快或变慢；
+ * 否则保留原来的时刻：加长时末尾多出一段，循环动作把最后一帧挪到新的末尾；剪短时剪掉后面，在新的末尾补一个关键帧（循环动作补成和第 0 帧一样，好接上）。
+ * sample 是原动作在某一帧的数值，剪短时用。波形和风是按整圈写的，不用改。
+ */
+export function retime(action: Action, { seconds, fps, loop, stretch }: Timing, sample: (frame: number) => Values): Action {
+  const frames = Math.max(1, Math.round(seconds * fps)), old = action.frames;
+  if (frames === old && fps === action.fps && loop === (action.loop !== false)) return action;
+  const scale = stretch ? frames / old : fps / action.fps;
+  const place = (frame: number) => frame === old ? (stretch ? frames : round(old * scale)) : round(frame * scale);
+  const channels: Action['channels'] = {};
+  let next: Action = { ...action, fps, frames, loop };
+  const eases: [string, [number, EaseMode][]][] = [];
+  for (const [name, channel] of Object.entries(action.channels)) {
+    if (!isRows(channel)) { channels[name] = channel; continue; }
+    let rows = channel.map(row => [place(row[0]), ...row.slice(1)]);
+    const ends = rows.length ? rows[rows.length - 1][0] : 0;
+    if (!stretch && loop && action.loop !== false && ends < frames && channel[channel.length - 1][0] === old) rows[rows.length - 1] = [frames, ...rows[rows.length - 1].slice(1)];
+    if (rows.some(row => row[0] > frames)) {
+      const kept = rows.filter(row => row[0] < frames), width = channel[0].length - 1;
+      const values = loop ? rows[0].slice(1) : Array.from({ length: width }, (_, index) => round(sample(frames / scale)[name]?.[index] ?? 0));
+      rows = [...kept, [frames, ...values]];
+    }
+    rows = rows.filter((row, index) => index === rows.length - 1 || row[0] !== rows[index + 1][0]);  // 拉得太短时挤到一起的只留后一个
+    channels[name] = rows;
+    const marks = action.ease?.[name];
+    if (marks) eases.push([name, marks.map(([at, mode]) => [place(at), mode] as [number, EaseMode]).filter(([at]) => rows.some(row => row[0] === at))]);
+  }
+  next = { ...next, channels };
+  delete next.ease;
+  for (const [name, marks] of eases) next = withEase(next, name, marks);
+  if (action.events) {
+    const events = action.events.map(([at, name]): ActionEvent => [Math.round(at * scale * 100) / 100, name]).filter(([at]) => at <= frames);
+    if (events.length) next.events = events;
+    else delete next.events;
+  }
+  if (action.effects) {
+    next.effects = action.effects.flatMap(effect => {
+      const start = Number(effect.start) * scale, end = Math.min(frames, Number(effect.end) * scale);
+      if (!(start < frames && end > start)) return [];
+      const marks = stretch && Array.isArray(effect.marks) ? (effect.marks as unknown[][]).map(mark => mark.map((value, index) => index === 6 && typeof value === 'number' ? round(value * scale) : value)) : effect.marks;
+      return [{ ...effect, start: round(start), end: round(end), ...(marks ? { marks } : {}) }];
+    });
+  }
+  return next;
 }
