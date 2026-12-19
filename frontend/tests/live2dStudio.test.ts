@@ -119,6 +119,11 @@ test('the outline is closed and follows the warped grid', () => {
 
 test('studio links open the right project and leave other parameters alone', () => {
   const id = 'l2d_0123456789abcdef01234567';
+  const side = studioLink('https://x.cn/?session=a#b', id, true, 'side');
+  assert.equal(side, `/?session=a&live2d=${id}&live2dView=side#b`);
+  assert.deepEqual(readStudioLink('https://x.cn' + side), { open: true, projectId: id, jobId: null, view: 'side' });
+  assert.equal(studioLink('https://x.cn' + side, id, true, 'front'), `/?session=a&live2d=${id}#b`);
+  assert.equal(studioLink('https://x.cn' + side, null, false), '/?session=a#b');
   assert.deepEqual(readStudioLink(`https://x.cn/?live2d=${id}`), { open: true, projectId: id, jobId: null });
   assert.deepEqual(readStudioLink('https://x.cn/?live2d=l2j_0123456789abcdef01234567'), { open: true, projectId: null, jobId: 'l2j_0123456789abcdef01234567' });
   assert.deepEqual(readStudioLink('https://x.cn/?live2d=../../etc'), { open: true, projectId: null, jobId: null });

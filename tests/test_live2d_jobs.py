@@ -536,6 +536,29 @@ class Live2DJobTests(Live2DCase):
         self.post(f'/projects/{front}/actions', {'wish': '攻击'})
         self.assertFalse(self.make_action_plan.call_args.kwargs['side'])
 
+    def test_multi_view_action_job_is_bound_to_its_original_view(self):
+        front = self.imported(extra={'source.png': picture()})
+        side = self.imported(rig={**character(), 'facing': 'right'}, extra={'source.png': picture()})
+        pair = self.post(f"/projects/{front['project_id']}/combine", {
+            'other_id': side['project_id'], 'revision': 1, 'other_revision': 1,
+        }).json()['views']
+        active = pair['side']
+        job = self.post(f'/projects/{active}/actions', {'wish': '侧面攻击'}).json()['job_id']
+        self.assertTrue(self.make_action_plan.call_args.kwargs['side'])
+        self.claim()
+        plan = self.get(f'/jobs/{job}')['plan']
+        plan['poses'] = []
+        self.assertEqual(self.post(f'/jobs/{job}/start', {'stage': 'build', 'plan': plan}).status_code, 200)
+        self.assertEqual(self.claim(['build'])['project_id'], active)
+        done = self.client.post(f'/api/live2d/worker/jobs/{job}/action', files={'file': ('a.zip', action_package())})
+        self.assertEqual(done.status_code, 200, done.text)
+        self.assertEqual(self.get(f'/projects/{active}')['document']['active'], 'attack')
+        for key in (pair['front'], front['project_id'], side['project_id']):
+            self.assertEqual(self.get(f'/projects/{key}')['document']['active'], 'idle')
+            self.assertEqual(self.get(f'/jobs?project_id={key}')['actions'], [])
+        self.assertEqual(self.client.delete(f"/api/live2d/projects/{pair['front']}").status_code, 200)
+        self.assertEqual(self.client.get(f'/api/live2d/jobs/{job}').status_code, 404)
+
     def test_an_action_plan_can_be_rewritten_and_needs_a_project_picture(self):
         bare = self.upload(bundle()).json()['project_id']
         self.assertEqual(self.post(f'/projects/{bare}/actions', {'wish': '点头'}).status_code, 422)

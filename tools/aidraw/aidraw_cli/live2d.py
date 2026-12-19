@@ -8,6 +8,7 @@
 import hashlib
 import io
 import json
+import math
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -87,8 +88,36 @@ def ground_y(character: dict, textures: dict[str, Image.Image], fallback: float)
     return max(soles, default=fallback)
 
 
-def build_bundle(project: dict, textures: dict[str, Image.Image], thumbnail: Image.Image | None, exported_at: str) -> tuple[dict, Image.Image, Image.Image]:
-    """工程数据 + 贴图 → (<key>.json 的内容, 图集, 缩略图)。纯函数，方便测试。"""
+def _standing_bounds(character: dict, textures: dict[str, Image.Image]) -> tuple[float, float, float]:
+    """用静止时可见的部件估计头顶、鞋底和两脚的水平中心。不受原图留白和动作替换件影响。"""
+    bounds = []
+    for part in character["parts"]:
+        opacity = part.get("opacity")
+        if part.get("hidden") or not part.get("alpha", 1) or (opacity and -opacity[1] / (opacity[2] - opacity[1]) <= 0):
+            continue
+        alpha = textures[part["texture"]].convert("RGBA").getchannel("A")
+        box = alpha.point(lambda a: 255 if a > 128 else 0).getbbox()
+        if not box:
+            continue
+        x, y, w, h = part["rect"]
+        adjust = part.get("adjust") or []
+        dx, dy, angle, sx, sy = [*adjust, *[0, 0, 0, 1, 1][len(adjust):]]
+        cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        corners = [((u - w / 2) * sx, (v - h / 2) * sy) for u in box[::2] for v in box[1::2]]
+        xs = [x + w / 2 + dx + u * cos - v * sin for u, v in corners]
+        ys = [y + h / 2 + dy + u * sin + v * cos for u, v in corners]
+        bounds.append((min(xs), min(ys), max(xs), max(ys)))
+    if not bounds:
+        raise CliError("没有可见部件，无法对齐两个朝向", EXIT_USAGE)
+    head, floor = min(box[1] for box in bounds), max(box[3] for box in bounds)
+    if floor <= head:
+        raise CliError("角色身高为零，请检查部件缩放", EXIT_USAGE)
+    # 远侧鞋在原画上可能比近侧高一点，把底部 5% 内的部件一起考虑。
+    feet = [box for box in bounds if box[3] >= floor - (floor - head) * .05]
+    return head, floor, round((min(b[0] for b in feet) + max(b[2] for b in feet)) / 2)
+
+
+def _view_data(project: dict, textures: dict[str, Image.Image], *, paired: bool) -> dict:
     document = project["document"]
     character = document["character"]
     actions = {action["id"]: action for action in document["actions"]}
@@ -97,21 +126,49 @@ def build_bundle(project: dict, textures: dict[str, Image.Image], thumbnail: Ima
     missing = sorted({part["texture"] for part in character["parts"]} - set(textures))
     if missing:
         raise CliError(f"缺少贴图：{'、'.join(missing[:5])}", EXIT_USAGE)
+    left, top, width, height = character["stage"]
+    source = character.get("source") or {"width": width + left, "height": height + top}
+    if paired:
+        head, floor, center = _standing_bounds(character, textures)
+        # 只向较窄的一边补透明边，保证左右翻转都绕着同一落脚点，不裁切动作范围。
+        half = math.ceil(max(center - left, left + width - center))
+        left, width = center - half, half * 2
+        character = {**character, "stage": [left, top, width, height]}
+    else:
+        center = source["width"] / 2
+        floor = ground_y(character, textures, source["height"])
+    return {
+        "character": character, "actions": actions, "default": default_action(document, actions),
+        "anchor": [round((center - left) / width, 4), round((floor - top) / height, 4)],
+        **({"standingHeight": floor - head} if paired else {}),
+    }
+
+
+def build_bundle(project: dict, textures: dict[str, Image.Image], thumbnail: Image.Image | None, exported_at: str,
+                 alternate: dict | None = None) -> tuple[dict, Image.Image, Image.Image]:
+    """单朝向沿用旧格式。多朝向共用一张图集，顶层仍可单独播放默认朝向。"""
+    primary = _view_data(project, textures, paired=alternate is not None)
+    source = {"project": project["project_id"], "revision": project.get("revision"), "exported_at": exported_at}
+    if alternate is not None:
+        other = _view_data(alternate, textures, paired=True)
+        settings = project["views"]
+        front, side = (primary, other) if project["view"] == "front" else (other, primary)
+        height = settings["height"] or front["standingHeight"]
+        for view in (front, side):
+            view["viewScale"] = height / view["standingHeight"]
+            if max(view["character"]["stage"][2:]) * view["viewScale"] > ATLAS_LIMIT:
+                raise CliError("按游戏身高缩放后画布太大，请在朝向设置里降低身高", EXIT_USAGE)
+        primary, other = (side, front) if settings["default_view"] == "side" else (front, side)
+        primary["alternate"] = other
+        revisions = {item["view"]: item["revision"] for item in (project, alternate)}
+        source.update(project=settings["front"], revision=revisions["front"], revisions=revisions)
     size, frames = pack_atlas({path: image.size for path, image in textures.items()})
     atlas = Image.new("RGBA", size, (0, 0, 0, 0))
     for path, (x, y, _, _) in frames.items():
         atlas.paste(textures[path].convert("RGBA"), (x, y))
-    left, top, width, height = character["stage"]
-    source = character.get("source") or {"width": width + left, "height": height + top}
-    floor = ground_y(character, textures, source["height"])
-    anchor = [round((source["width"] / 2 - left) / width, 4), round((floor - top) / height, 4)]
     data = {
-        "format": FORMAT, "version": VERSION, "name": project["name"],
-        "character": character, "actions": actions,
-        "default": default_action(document, actions),
-        "atlas": {"frames": frames},
-        "anchor": anchor,
-        "source": {"project": project["project_id"], "revision": project.get("revision"), "exported_at": exported_at},
+        "format": FORMAT, "version": VERSION, "name": project["name"], **primary,
+        "atlas": {"frames": frames}, "source": source,
     }
     thumb = (thumbnail or atlas).convert("RGBA")
     thumb.thumbnail((THUMB_EDGE, THUMB_EDGE), Image.LANCZOS)
@@ -207,7 +264,33 @@ def fetch_images(client, urls: dict[str, str]) -> dict[str, Image.Image]:
 
 def run_live2d_list(args, config, client):
     projects = client.json("GET", "/api/live2d/projects")["projects"]
-    return {"ok": True, "projects": [{key: project.get(key) for key in ("project_id", "name", "revision", "part_count", "updated_at")} for project in projects]}, EXIT_OK
+    return {"ok": True, "projects": [{key: project.get(key) for key in ("project_id", "name", "revision", "part_count", "updated_at", "view", "views")} for project in projects]}, EXIT_OK
+
+
+def export_inputs(client, project: dict) -> tuple[dict, dict | None, dict[str, str]]:
+    """同名部件在两边的贴图可以完全不同。只改交付副本中的引用，不修改原始工程。"""
+    settings = project.get("views")
+    if not settings:
+        paths = {part["texture"] for part in project["document"]["character"]["parts"]}
+        return project, None, {path: project["base_url"] + path for path in sorted(paths)}
+    urls = {}
+
+    def prepare(view: str) -> dict:
+        key = settings[view]
+        if not PROJECT_ID.fullmatch(key):
+            raise CliError("朝向的工程编号不正确", EXIT_USAGE)
+        item = project if key == project["project_id"] else find_project(client, key)
+        if item.get("views") != settings or item.get("view") != view:
+            raise CliError("朝向设置已变化，请重新导出", EXIT_USAGE)
+        doc = item["document"]
+        parts = []
+        for part in doc["character"]["parts"]:
+            path = f"{view}/{part['texture']}"
+            urls[path] = item["base_url"] + part["texture"]
+            parts.append({**part, "texture": path})
+        return {**item, "document": {**doc, "character": {**doc["character"], "parts": parts}}}
+
+    return prepare("front"), prepare("side"), urls
 
 
 def run_live2d_export(args, config, client):
@@ -220,14 +303,13 @@ def run_live2d_export(args, config, client):
     pack = game / (args.pack or "public/assets/asset-pack.json")
     if not pack.is_file():
         raise CliError(f"找不到 asset pack：{pack}（可以用 --pack 指定）", EXIT_USAGE)
-    project = find_project(client, args.project)
-    base = project["base_url"]
-    paths = sorted({part["texture"] for part in project["document"]["character"]["parts"]})
-    textures = fetch_images(client, {path: base + path for path in paths})
-    thumb_url = project.get("thumbnail") or project.get("source_image")
+    project, alternate, urls = export_inputs(client, find_project(client, args.project))
+    textures = fetch_images(client, urls)
+    cover = alternate if alternate and project["views"]["default_view"] == "side" else project
+    thumb_url = cover.get("thumbnail") or cover.get("source_image")
     thumbnail = fetch_images(client, {"thumb": thumb_url})["thumb"] if thumb_url else None
     exported_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    data, atlas, thumb = build_bundle(project, textures, thumbnail, exported_at)
+    data, atlas, thumb = build_bundle(project, textures, thumbnail, exported_at, alternate)
 
     folder = public / args.dir / args.key
     written = {
@@ -242,18 +324,20 @@ def run_live2d_export(args, config, client):
         runtime = {name: write_if_changed(vendor / name, content) for name, content in runtime_files().items()}
     registered = register(pack, args.key, url, args.section)
     stage = data["character"]["stage"]
+    scale = data.get("viewScale", 1)
+    revisions = {"revisions": data["source"]["revisions"]} if alternate else {}
     link = f"{config['public_url']}/?live2d={project['project_id']}"
     spec_entry = None
     spec_path = game / args.spec
     if spec_path.exists() or args.spec != "art/spec.json":
         spec_entry = update_spec(spec_path, args.key, {
             "path": str((folder / f"{args.key}.json").relative_to(game)), "kind": "live2d", "status": "generated", "ai": True,
-            "size": {"w": stage[2], "h": stage[3]}, "origin": data["anchor"],
-            "source": {"live2d_project": project["project_id"], "revision": project.get("revision"), "url": link,
+            "size": {"w": round(stage[2] * scale), "h": round(stage[3] * scale)}, "origin": data["anchor"],
+            "source": {"live2d_project": project["project_id"], "revision": project.get("revision"), "url": link, **revisions,
                        "sha256": hashlib.sha256((folder / f"{args.key}.json").read_bytes()).hexdigest()},
         })
     jobs.append(args.job, "deliver", kind="live2d", key=args.key, project=project["project_id"], revision=project.get("revision"),
-                files=[str((folder / name).relative_to(game)) for name in written], step=args.step)
+                files=[str((folder / name).relative_to(game)) for name in written], step=args.step, **revisions)
     return {
         "ok": True, "key": args.key, "name": project["name"], "project": project["project_id"], "revision": project.get("revision"),
         "url": url, "folder": str(folder), "written": written, "runtime": runtime, "asset_pack": registered, "spec": spec_entry,
@@ -261,6 +345,10 @@ def run_live2d_export(args, config, client):
         "actions": {action_id: action.get("label", action_id) for action_id, action in data["actions"].items()},
         "expressions": sorted((data["character"].get("expressions") or {})),
         "default": data["default"], "anchor": data["anchor"], "link": link,
+        **({"views": {("side" if view["character"].get("facing") else "front"): {
+            "actions": list(view["actions"]), "expressions": list(view["character"].get("expressions") or {}),
+            "height": view["standingHeight"] * view["viewScale"], "anchor": view["anchor"],
+        } for view in (data, data["alternate"])}, **revisions} if alternate else {}),
         "usage": f'import "./vendor/live2d/live2d";  …  this.add.live2d(x, y, "{args.key}")',
     }, EXIT_OK
 

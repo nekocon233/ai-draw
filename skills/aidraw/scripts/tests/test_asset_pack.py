@@ -128,6 +128,24 @@ class Live2DCheckTests(unittest.TestCase):
         mage = json.loads(fresh.read_text())["assets"]["mage"]
         self.assertEqual((mage["status"], mage["source"]), ("final", {"revision": 9}))
 
+    def test_check_uses_both_views_of_the_shared_atlas(self):
+        self.write_character()
+        run("register", self.pack, "--key", "mage", "--url", "assets/live2d/mage/mage.json", "--type", "live2d")
+        path = self.root / "public/assets/live2d/mage/mage.json"
+        data = json.loads(path.read_text())
+        data["character"]["parts"] = [{"texture": "textures/a.png"}]
+        data["alternate"] = {"default": "run", "actions": {"run": {}},
+                             "character": {"facing": "right", "parts": [{"texture": "side/textures/a.png"}]}}
+        path.write_text(json.dumps(data))
+        args = ("check", "--spec", self.spec, "--root", self.root, "--pack", self.pack, "mage")
+        self.assertEqual(run(*args)[0], 1)
+        data["atlas"]["frames"]["side/textures/a.png"] = [32, 0, 30, 40]
+        path.write_text(json.dumps(data))
+        code, check = run(*args)
+        self.assertEqual(code, 0, check)
+        self.assertEqual(check["results"][0]["views"]["side"]["actions"], ["run"])
+        self.assertEqual(check["results"][0]["parts"], 2)
+
     def test_missing_files_outside_frames_and_wrong_type_are_reported(self):
         self.write_character(frames={"textures/a.png": [40, 40, 30, 40]}, thumb=False)
         run("register", self.pack, "--key", "mage", "--url", "assets/live2d/mage/mage.json")

@@ -10,7 +10,7 @@
  *   heroine.play("attack", { then: "idle" }).on("event", (name: string) => …);
  *   heroine.setExpression("smile").talk(true).lookAt(pointer.x, pointer.y);
  *
- * 每个角色用自己的一块画布和 WebGL2 上下文画，每帧上传成 Phaser 贴图。同屏一两个角色在桌面浏览器上没问题；
+ * 每个朝向各用一块画布和 WebGL2 上下文，每帧只更新当前朝向。同屏一两个角色在桌面浏览器上没问题；
  * 浏览器对 WebGL 上下文的数量有上限（一般 16 个），角色多了要换做法。
  */
 import Phaser from "phaser";
@@ -19,7 +19,7 @@ import type { MeshPlayerApi, Player } from "./engine.js";
 import type { Action, Character, Point, Values } from "./types";
 
 export const LIVE2D_FORMAT = "ai-draw-live2d";
-export const LIVE2D_RUNTIME_VERSION = 2;
+export const LIVE2D_RUNTIME_VERSION = 3;
 
 const MeshPlayer = (globalThis as unknown as { MeshPlayer: MeshPlayerApi }).MeshPlayer;
 
@@ -34,20 +34,28 @@ export interface Live2DAction extends Action {
 	events?: [number, string][];
 }
 
-/** `aidraw live2d export` 写出的 <key>.json。 */
-export interface Live2DData {
-	format: typeof LIVE2D_FORMAT;
-	version: number;
-	name: string;
+export type Live2DViewName = "front" | "side";
+
+export interface Live2DView {
+	/** 从原画像素换算到游戏坐标的倍率。两个朝向按静止时的可见身高对齐。 */
+	viewScale?: number;
+	standingHeight?: number;
 	character: Character & { expressions?: Record<string, ExpressionPreset> };
 	actions: Record<string, Live2DAction>;
 	/** 不指定动作时播的那一个 */
 	default: string;
+	anchor?: Point;
+}
+
+/** 默认朝向在顶层，单朝向文件没有 alternate。两个朝向的贴图都在这张图集里。 */
+export interface Live2DData extends Live2DView {
+	format: typeof LIVE2D_FORMAT;
+	version: number;
+	name: string;
+	alternate?: Live2DView;
 	/** 图集里每张部件贴图的位置 [x, y, 宽, 高]，图集是同名的 .png */
 	atlas: { frames: Record<string, [number, number, number, number]> };
-	/** 默认锚点（画布上的比例），一般是原图底边中点 */
-	anchor?: Point;
-	source?: { project?: string; revision?: number; exported_at?: string };
+	source?: { project?: string; revision?: number; revisions?: Record<Live2DViewName, number>; exported_at?: string };
 }
 
 export interface Live2DFileConfig {
@@ -60,7 +68,9 @@ export interface Live2DFileConfig {
 }
 
 export interface Live2DOptions {
-	/** 开始播哪个动作，默认是工程当前的动作 */
+	/** 起始朝向。未指定时按动作选择，两个朝向都有的动作使用工程默认朝向。 */
+	view?: Live2DViewName;
+	/** 开始播哪个动作，默认是该朝向的待机 */
 	action?: string;
 	expression?: string;
 	flipX?: boolean;
@@ -168,7 +178,16 @@ let serial = 0;
 export class Live2DCharacter extends Phaser.GameObjects.Image {
 
 	readonly characterKey: string;
-	readonly live2d: Live2DData;
+	private readonly drawings = new Map<Live2DViewName, Live2DData>();
+	private readonly players = new Map<Live2DViewName, { player: Player; key: string }>();
+	private drawing: Live2DData;
+	private readonly originOverride?: Point;
+	private lastSide: "left" | "right" | null = null;
+
+	/** 目前这套骨架和动作。 */
+	get live2d(): Live2DData { return this.drawing; }
+	get view(): Live2DViewName { return this.drawing.character.facing ? "side" : "front"; }
+	get views(): Live2DViewName[] { return [...this.drawings.keys()]; }
 	/** 第一帧画好以后完成 */
 	readonly ready: Promise<this>;
 	player: Player | null = null;
@@ -180,9 +199,8 @@ export class Live2DCharacter extends Phaser.GameObjects.Image {
 	paused = false;
 	autoBlink: boolean;
 
-	private readonly canvas = document.createElement("canvas");
-	private readonly liveKey: string;
-	private readonly resolution: number;
+	private readonly pixelRatio: number;
+	private get resolution(): number { return this.pixelRatio * (this.drawing.viewScale ?? 1); }
 	private destroyed = false;
 	private ended = false;
 	private firstTick = true;
@@ -199,36 +217,66 @@ export class Live2DCharacter extends Phaser.GameObjects.Image {
 			throw new Error(`Live2D 角色“${key}”还没有加载：先在 preload 里 this.load.live2d("${key}", …)，或在 asset pack 里登记`);
 		}
 		this.characterKey = key;
-		this.live2d = data;
-		this.action = options.action && data.actions[options.action] ? options.action : data.default;
-		this.resolution = options.resolution ?? 1;
+		this.drawings.set(data.character.facing ? "side" : "front", data);
+		if (data.alternate) {
+			const { alternate, ...main } = data;
+			this.drawings.set(alternate.character.facing ? "side" : "front", { ...main, ...alternate, alternate: main });
+		}
+		const preferred = options.view && this.drawings.get(options.view);
+		this.drawing = preferred || (options.action && this.forAction(options.action)) || data;
+		this.action = options.action && Object.prototype.hasOwnProperty.call(this.drawing.actions, options.action) ? options.action : this.drawing.default;
+		this.pixelRatio = options.resolution ?? 1;
 		this.autoBlink = options.autoBlink ?? true;
-		this.liveKey = `${key}__live2d_${++serial}`;
-		const [ox, oy] = options.origin ?? data.anchor ?? [0.5, 1];
-		this.setOrigin(ox, oy);
-		if (options.flipX) {
-			this.setFlipX(true);
-		}
-		if (options.expression) {
-			this.setExpression(options.expression, 0);
-		}
+		this.originOverride = options.origin;
+		this.align();
+		if (options.flipX) this.setFlipX(true);
+		if (options.expression) this.setExpression(options.expression, 0);
 		this.ready = this.boot().then(() => this);
 	}
 
+	private forAction(name: string) {
+		return [...this.drawings.values()].find(data => Object.prototype.hasOwnProperty.call(data.actions, name));
+	}
+
+	private align() {
+		const [x, y] = this.originOverride ?? this.live2d.anchor ?? [0.5, 1];
+		this.setOrigin(x, y);
+	}
+
 	private async boot() {
-		const data = this.live2d;
-		const player = await MeshPlayer.create(this.canvas, data.character, data.actions[this.action], partSources(this.scene, this.characterKey, data), { pixelRatio: this.resolution, autoplay: false });
-		if (this.destroyed) {
-			player.destroy();
-			return;
+		try {
+			// 两面一次备好。之后转身只更换贴图和播放器，不重新解码或重算弹簧。
+			const sources = partSources(this.scene, this.characterKey, this.live2d);
+			for (const [view, data] of this.drawings) {
+				const canvas = document.createElement("canvas");
+				const player = await MeshPlayer.create(canvas, data.character, data.actions[data.default], sources, {
+					pixelRatio: this.pixelRatio * (data.viewScale ?? 1), autoplay: false,
+				});
+				if (this.destroyed) {
+					player.destroy();
+					return;
+				}
+				const key = `${this.characterKey}__live2d_${++serial}`;
+				this.players.set(view, { player, key });
+				player.prepare(Object.values(data.actions));
+				this.scene.sys.textures.addImage(key, canvas as unknown as HTMLImageElement);
+			}
+			this.bindDrawing();
+		} catch (error) {
+			this.releaseDrawings();
+			throw error;
 		}
-		player.prepare(Object.values(data.actions));
-		this.player = player;
-		player.seek(this.time);
-		this.scene.sys.textures.addImage(this.liveKey, this.canvas as unknown as HTMLImageElement);
-		this.setTexture(this.liveKey);
-		this.render2d();
 		this.emit("ready", this);
+	}
+
+	private bindDrawing() {
+		const slot = this.players.get(this.view);
+		if (!slot) return;
+		this.player = slot.player;
+		this.player.setAction(this.live2d.actions[this.action]);
+		this.setTexture(slot.key);
+		this.align();
+		this.render2d();
 	}
 
 	addedToScene() {
@@ -268,11 +316,36 @@ export class Live2DCharacter extends Phaser.GameObjects.Image {
 		return this.flipX ? (drawn === "right" ? "left" : "right") : drawn;
 	}
 
-	/** 让侧面角色朝向一边：画的方向和要的方向不一样时水平翻转。正面角色不变。 */
-	face(direction: "left" | "right"): this {
-		const drawn = this.live2d.character.facing;
-		if (drawn) {
-			this.setFlipX(drawn !== direction);
+	/** 在同一个游戏对象上切换整套骨架。两面同名动作分别保留，切换时默认从待机开始。 */
+	setView(view: Live2DViewName, action?: string): this {
+		const next = this.drawings.get(view);
+		if (!next || (action && !Object.prototype.hasOwnProperty.call(next.actions, action))) return this;
+		if (next === this.drawing) return action ? this.play(action) : this;
+		if (this.facing) this.lastSide = this.facing;
+		this.drawing = next;
+		this.action = action ?? next.default;
+		this.time = 0;
+		this.next = null;
+		this.firstTick = true;
+		this.ended = false;
+		this.mood = { name: null, from: {}, to: {}, k: 1, length: 0 };
+		this.gaze.x = this.gaze.y = 0;
+		this.setFlipX(view === "side" && !!this.lastSide && this.lastSide !== next.character.facing);
+		if (this.player) this.bindDrawing();
+		else this.align();
+		this.emit("viewchange", view);
+		this.emit("start", this.action);
+		return this;
+	}
+
+	/** 走动时按方向选侧面并翻转，交谈时用 front。没有对应朝向的老角色保持现状。 */
+	face(direction: "left" | "right" | "front"): this {
+		if (direction === "front") return this.setView("front");
+		const side = this.drawings.get("side");
+		if (side) {
+			this.lastSide = direction;
+			this.setView("side");
+			this.setFlipX(side.character.facing !== direction);
 		}
 		return this;
 	}
@@ -282,17 +355,24 @@ export class Live2DCharacter extends Phaser.GameObjects.Image {
 	 * 动作没写 travel 时是 0。按这个速度移动角色，支撑脚才不会在地上打滑。
 	 */
 	speedOf(name: string = this.action): number {
-		const clip = this.live2d.actions[name];
-		if (!clip?.travel) {
+		const data = Object.prototype.hasOwnProperty.call(this.drawing.actions, name) ? this.drawing : this.forAction(name);
+		const clip = data?.actions[name];
+		if (!data || !clip?.travel) {
 			return 0;
 		}
-		return clip.travel / (clip.frames / clip.fps) * Math.abs(this.scaleX) * this.resolution * this.timeScale;
+		return clip.travel / (clip.frames / clip.fps) * Math.abs(this.scaleX) * this.pixelRatio * (data.viewScale ?? 1) * this.timeScale;
 	}
 
 	/** 播一个动作。默认用 0.2 秒从上一个过渡过来；正在播同一个动作时什么也不做（除非 restart）。 */
 	play(name: string, options: PlayOptions = {}): this {
-		const clip = this.live2d.actions[name];
+		const clip = Object.prototype.hasOwnProperty.call(this.drawing.actions, name) ? this.drawing.actions[name] : null;
 		if (!clip) {
+			const other = this.forAction(name);
+			if (other) {
+				this.setView(other.character.facing ? "side" : "front", name);
+				this.next = options.then ?? null;
+				return this;
+			}
 			console.warn(`Live2D 角色“${this.characterKey}”没有动作“${name}”，可以用的有：${this.actions.join("、")}`);
 			return this;
 		}
@@ -387,11 +467,16 @@ export class Live2DCharacter extends Phaser.GameObjects.Image {
 
 	preDestroy() {
 		this.destroyed = true;
-		this.player?.destroy();
+		this.releaseDrawings();
+	}
+
+	private releaseDrawings() {
 		this.player = null;
-		if (this.scene?.sys.textures.exists(this.liveKey)) {
-			this.scene.sys.textures.remove(this.liveKey);
+		for (const { player, key } of this.players.values()) {
+			player.destroy();
+			if (this.scene?.sys.textures.exists(key)) this.scene.sys.textures.remove(key);
 		}
+		this.players.clear();
 	}
 
 	// ---------------------------------------------------------------- 内部

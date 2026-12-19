@@ -9,7 +9,7 @@ import { findAction } from './document';
 import { record, redo, startHistory, undo, type History } from './history';
 import type { Player } from './engine';
 import type { StageController } from './stageController';
-import type { Action, FieldRef, ProjectDetail, StudioDocument, Values } from './types';
+import type { Action, FieldRef, ProjectDetail, StudioDocument, Values, ViewName, ViewSettings } from './types';
 
 export type Tool = 'select' | 'rig' | 'mesh' | 'hand';
 export type Backdrop = 'plain' | 'grid' | 'dark';
@@ -38,10 +38,12 @@ interface StudioState {
   /** 在画布上移动、旋转、缩放时，同组的部件一起动。 */
   together: boolean;
 
-  openStudio: (projectId?: string | null) => void;
+  openStudio: (projectId?: string | null, view?: ViewName) => void;
   /** 离开当前工程：先保存；没存上就留在原处并返回 false，force 时丢掉改动照样离开。 */
   leave: (target: 'chat' | 'projects', force?: boolean) => Promise<boolean>;
-  loadProject: (projectId: string) => Promise<void>;
+  loadProject: (projectId: string, view?: ViewName) => Promise<void>;
+  switchView: (view: ViewName) => Promise<boolean>;
+  setViewSettings: (settings: ViewSettings) => void;
   /** 用一张图新建；没有保存的工程会先保存。 */
   createFrom: (draft: Draft) => Promise<void>;
   openJob: (job: JobDetail | string) => Promise<void>;
@@ -80,10 +82,11 @@ const AUTOSAVE_MS = 1200;
 let timer: number | undefined;
 let saving: Promise<void> | null = null;
 let pendingName: string | null = null;
+let pendingViews: ViewSettings | null = null;
 let loadToken = 0;
 
-const syncUrl = (id: string | null, open: boolean) => {
-  window.history?.replaceState(window.history.state, '', studioLink(window.location.href, id, open));
+const syncUrl = (id: string | null, open: boolean, view?: ViewName) => {
+  window.history?.replaceState(window.history.state, '', studioLink(window.location.href, id, open, view));
 };
 
 const blank = {
@@ -100,13 +103,20 @@ export const useStudio = create<StudioState>((set, get) => {
     set({ history, saveState: get().saveState === 'conflict' ? 'conflict' : 'dirty' });
     if (get().saveState !== 'conflict') schedule();
   };
-  const show = (detail: ProjectDetail) => {
+  // 仅保留同一工程另一个朝向的撤销记录。切回时先取服务器的版本，不能覆盖别处或 AI 的修改。
+  let parked: { id: string; revision: number; history: History<StudioDocument> } | null = null;
+  const show = (detail: ProjectDetail, switching = false) => {
     const { document, ...project } = detail;
+    const cached = switching && parked?.id === project.project_id && parked.revision === project.revision ? parked.history : null;
+    const current = get();
+    parked = switching && current.project && current.history
+      ? { id: current.project.project_id, revision: current.project.revision, history: current.history } : null;
     pendingName = null;
+    pendingViews = null;
     window.clearTimeout(timer);
     clock.set({ time: 0, values: {} });
-    set({ ...blank, status: 'ready', project, history: startHistory(document), playing: true });
-    syncUrl(project.project_id, true);
+    set({ ...blank, status: 'ready', project, history: cached ?? startHistory(document), playing: switching ? current.playing : true });
+    syncUrl(project.views?.front ?? project.project_id, true, project.views ? project.view : undefined);
     void useJobs.getState().loadRedraws(project.project_id);
   };
   /** 换工程、去看任务之前，把正在改的工程存好放下。没存上就留在原处，顶栏会显示怎么回事。 */
@@ -115,11 +125,14 @@ export const useStudio = create<StudioState>((set, get) => {
   return {
     open: false, status: 'picking', project: null, history: null, tool: 'select', speed: 1, loop: true, guides: false, backdrop: 'plain', together: false, ...blank,
 
-    openStudio: projectId => {
+    openStudio: (projectId, view) => {
       set({ open: true });
       const current = get().project?.project_id;
-      if (projectId && projectId !== current) void putDown().then(ok => { if (ok) void get().loadProject(projectId); });
-      else if (current) syncUrl(current, true);
+      if (projectId && projectId !== current) void putDown().then(ok => { if (ok) void get().loadProject(projectId, view); });
+      else if (current) {
+        const project = get().project!;
+        syncUrl(project.views?.front ?? current, true, project.views ? project.view : undefined);
+      }
       else if (get().status === 'creating') syncUrl(useJobs.getState().job?.job_id ?? null, true);
       else { set({ status: 'picking' }); syncUrl(null, true); }
     },
@@ -130,6 +143,7 @@ export const useStudio = create<StudioState>((set, get) => {
       }
       window.clearTimeout(timer);
       loadToken += 1;
+      parked = null;
       if (get().status === 'creating') useJobs.getState().close();
       set({ ...blank, open: target === 'projects', project: null, history: null, status: 'picking' });
       syncUrl(null, target === 'projects');
@@ -150,16 +164,36 @@ export const useStudio = create<StudioState>((set, get) => {
       syncUrl(id, true);
     },
     showProjects: () => { void get().leave('projects'); },
-    loadProject: async projectId => {
+    loadProject: async (projectId, view) => {
       const token = ++loadToken;
       if (get().status === 'creating') useJobs.getState().close();
       set({ ...blank, status: 'loading', project: null, history: null });
       try {
-        const detail = await live2dApi.get(projectId);
+        const detail = await live2dApi.get(projectId, view);
         if (token === loadToken) show(detail);
       } catch (error) {
         if (token === loadToken) set({ status: 'failed', error: error instanceof Error ? error.message : '工程打不开' });
       }
+    },
+    switchView: async view => {
+      const from = get().project;
+      if (!from?.views || from.view === view) return false;
+      const token = ++loadToken;
+      await get().save();
+      if (token !== loadToken || get().saveState !== 'saved') return false;
+      const detail = await live2dApi.get(from.views[view]);
+      // 等请求时仍可编辑、离开、切到别的工程。发生改动时保留原画布，让用户重试。
+      if (token !== loadToken || get().project?.project_id !== from.project_id || get().saveState !== 'saved'
+        || detail.views?.front !== from.views.front || detail.view !== view) return false;
+      show(detail, true);
+      return true;
+    },
+    setViewSettings: settings => {
+      const { project, saveState } = get();
+      if (!project?.views || saveState === 'conflict') return;
+      pendingViews = settings;
+      set({ project: { ...project, views: { ...project.views, ...settings } }, saveState: 'dirty' });
+      schedule();
     },
     adoptProject: detail => { loadToken += 1; show(detail); },
 
@@ -203,13 +237,14 @@ export const useStudio = create<StudioState>((set, get) => {
       while (saving) await saving; // 几处同时来存时排队，后面的会看到已经存好
       const { project, history, saveState } = get();
       if (!project || !history || saveState === 'saved' || saveState === 'conflict') return;
-      const document = history.present, name = pendingName, id = project.project_id;
+      const document = history.present, name = pendingName, settings = pendingViews, id = project.project_id;
       set({ saveState: 'saving' });
-      saving = live2dApi.save(id, { revision: project.revision, document, ...(name ? { name } : {}) }).then(summary => {
+      saving = live2dApi.save(id, { revision: project.revision, document, ...(name ? { name } : {}), ...(settings ? { view_settings: settings } : {}) }).then(summary => {
         const now = get();
         if (now.project?.project_id !== id) return;
         if (pendingName === name) pendingName = null;
-        const clean = now.history?.present === document && pendingName === null;
+        if (pendingViews === settings) pendingViews = null;
+        const clean = now.history?.present === document && pendingName === null && pendingViews === null;
         set({ project: { ...now.project, revision: summary.revision, part_count: summary.part_count, updated_at: summary.updated_at }, saveState: clean ? 'saved' : 'dirty' });
         if (!clean) schedule();
       }, (error: { status?: number }) => {
@@ -256,7 +291,7 @@ export function currentAction(): Action | null {
 export function openLinkedStudio(): void {
   const link = readStudioLink(window.location.href);
   if (link.jobId) void useStudio.getState().openJob(link.jobId);
-  else if (link.open) useStudio.getState().openStudio(link.projectId);
+  else if (link.open) useStudio.getState().openStudio(link.projectId, link.view);
 }
 
 let originals: { id: string; document: Promise<StudioDocument> } | null = null;

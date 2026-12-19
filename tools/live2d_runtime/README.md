@@ -10,6 +10,22 @@
 - 改了接口要把 `LIVE2D_RUNTIME_VERSION` 加一，并照顾已经交付出去的游戏：数据格式只能加可选字段。
 - 验证：用 `phaser-new` 建一个临时游戏，导出一个角色，跑 `npm run check` 和 `npm test`，再用浏览器看动作、表情、说话。
 
+## 一个角色的正面和侧面
+
+在 Studio 顶栏点「组合朝向」，选另一面，另存为新工程。用组合工程的名字或编号执行一次 `aidraw live2d export`。游戏只加载一个 key，运行时 v3 会准备两面。原来的单朝向工程和调用仍然有效。
+
+```ts
+const hero = this.add.live2d(600, floorY, "heroine", { view: "side" });
+await hero.ready;
+hero.face("left").play("run");           // 侧面朝左，按 speedOf() 移动
+hero.face("front").talk(true);           // 同一个对象换到正面待机
+hero.talk(false).setView("side", "run"); // 保留刚才的左右方向
+```
+
+- `hero.views` 列出可用朝向，`hero.view` 取当前值。切换时发出 `viewchange`。同名动作优先用当前朝向，动作只在另一面存在时 `play` 会自动换向。表情按各自的滑块设置，换面时清除上一面的表情。
+- `hero.face("left")` 和 `hero.face("right")` 都会选择侧面并按需翻转。游戏身高是缩放为 1 时的可见高度，`speedOf()` 已包含朝向的比例补偿。需要更高清晰度时可将 `resolution` 设为 2，同时将 `setScale` 设为 0.5。
+- Phaser 工作室的角色字段支持 `live2d:views@character`，动作和表情按同一物件的 `view` 选择。项目里保留 `source.revisions` 便于核对实际交付的两份版本。
+
 ## 侧面角色
 
 版本 2 增加了 `face("left")`、`face("right")`、`facing` 和 `speedOf(action?)`。未声明 `character.facing` 的老角色仍按原方式播放。

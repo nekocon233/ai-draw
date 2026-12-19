@@ -74,7 +74,13 @@ export default function ExportDialog({ onClose }: { onClose: () => void }) {
       if (format === 'bundle') {
         step('正在打包', 40);
         const { buildBundle } = await import('./bundle');
-        saveBlob(await buildBundle({ name: project.name, document: live, baseUrl: project.base_url, sourceUrl: project.source_image }), `${project.name}.zip`);
+        const input = { name: project.name, document: live, baseUrl: project.base_url, sourceUrl: project.source_image };
+        const other = project.views && await live2dApi.get(project.views[project.view === 'front' ? 'side' : 'front']);
+        const pair = other && project.views ? {
+          current: project.view, settings: project.views,
+          other: { name: project.name, document: other.document, baseUrl: other.base_url, sourceUrl: other.source_image },
+        } : undefined;
+        saveBlob(await buildBundle(input, pair), `${project.name}.zip`);
         message.success('网页包已导出');
       } else if (format === 'psd') {
         step('正在生成 PSD', 40);
@@ -139,6 +145,7 @@ export default function ExportDialog({ onClose }: { onClose: () => void }) {
             {scale > 1 && (isRender(format) || format === 'png') && <em>原图只有 {studio.character.source?.width ?? 768}×{studio.character.source?.height ?? 1024}，放大后线条会变软</em>}
             {format === 'png' && `播放头停在 ${clock.get().time.toFixed(2)} 秒${held ? '，包含还没写进动作的参数' : ''}`}
             {isRender(format) && held && <em>临时调的参数还没写进动作，不会出现在导出里</em>}
+            {project.views && (format === 'bundle' ? '包含正面和侧面，可切换预览。' : `仅导出当前${project.view === 'front' ? '正面' : '侧面'}。 `)}
             {format === 'bundle' && 'ZIP 里有能直接打开的网页、Phaser 示例、播放引擎、全部动作和贴图。以后可以在工程列表里导回来。'}
             {format === 'psd' && `${studio.character.parts.length} 个部件各一层，按前后次序排好。改的时候保留图层名末尾的 [编号] 和画布大小。`}
           </p>

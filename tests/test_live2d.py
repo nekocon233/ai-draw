@@ -219,6 +219,95 @@ class Live2DCase(unittest.TestCase):
         return self.storage.upload_dir / 'live2d' / str(user) / project_id
 
 
+class Live2DViewTests(Live2DCase):
+    root = '/api/live2d/projects/'
+
+    def combine(self, one, two, **options):
+        return self.client.post(self.root + one['project_id'] + '/combine', json={
+            'other_id': two['project_id'], 'revision': one['revision'], 'other_revision': two['revision'], **options})
+
+    def test_combined_project_owns_two_independent_copies_with_one_card(self):
+        front = self.imported(extra={'source.png': png((64, 64))})
+        side = self.imported(rig={**character(), 'facing': 'left'}, actions={'walk': {**action(), 'travel': 45}})
+        response = self.combine(side, front, name='小测试 · 全身', height=380, default_view='side')
+        self.assertEqual(response.status_code, 200, response.text)
+        combined = response.json()
+        views = combined['views']
+        self.assertEqual((combined['view'], views['front'], views['default_view'], views['height']), ('front', combined['project_id'], 'side', 380))
+        self.assertEqual(len({front['project_id'], side['project_id'], views['front'], views['side']}), 4)
+        listing = self.client.get(self.root[:-1]).json()['projects']
+        self.assertEqual((len(listing), listing[0]['part_count'], listing[0]['views']), (3, 6, views))
+        for view, old in [('front', front), ('side', side)]:
+            url = self.root + views[view]
+            self.assertEqual(self.client.delete(self.root + old['project_id']).status_code, 200)
+            d = self.client.get(url).json()
+            self.assertEqual((d['view'], d['document'], d['name']), (view, old['document'], combined['name']))
+            self.assertTrue((self.folder(views[view]) / d['document']['character']['parts'][0]['texture']).is_file())
+            self.assertEqual(self.client.get(url + '/original').json()['document'], old['document'])
+        self.assertTrue((self.storage.upload_dir / combined['source_image'].removeprefix('/uploads/')).is_file())
+        # 改侧面的动作和正面并行保存，改名、默认朝向和身高则让另一侧过期。
+        data = copy.deepcopy(side['document'])
+        data['actions'][0]['travel'] = 55
+        a, b = [self.root + views[v] for v in ('front', 'side')]
+        self.assertEqual(self.client.get(a + '?view=side').json()['project_id'], views['side'])
+        self.assertEqual(self.client.get(b + '?view=front').json()['project_id'], views['front'])
+        self.assertEqual(self.client.put(b, json={'revision': 1, 'document': data}).status_code, 200)
+        self.assertEqual(self.client.get(a).json()['revision'], 1)
+        self.assertEqual(self.client.put(a, json={'revision': 1, 'document': data}).status_code, 422)
+        saved = self.client.put(a, json={'revision': 1, 'name': '新名', 'view_settings': {'default_view': 'front', 'height': 420}})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(self.client.put(b, json={'revision': 2, 'document': data}).status_code, 409)
+        after = self.client.get(b).json()
+        self.assertEqual((after['name'], after['views']['height'], after['views']['default_view'], after['document']), ('新名', 420, 'front', data))
+        self.assertEqual(self.client.get(a).json()['document'], front['document'])
+        duplicated = self.client.post(b + '/duplicate').json()
+        self.assertEqual(duplicated['views']['height'], 420)
+        self.assertEqual(self.client.delete(b).status_code, 409)
+        self.assertEqual(self.client.delete(a).status_code, 200)
+        for key in ('front', 'side'):
+            self.assertFalse(self.folder(views[key]).exists())
+            self.assertEqual(self.client.get(self.root + views[key]).status_code, 404)
+            self.assertEqual(self.client.get(self.root + duplicated['views'][key]).status_code, 200)
+        self.assertEqual(len(self.client.get(self.root[:-1]).json()['projects']), 1)
+
+    def test_views_reject_stale_mismatched_and_foreign_sources_and_rollback_files(self):
+        front, other = self.imported(), self.imported()
+        side = self.imported(rig={**character(), 'facing': 'right'})
+        self.assertEqual(self.combine(front, front).status_code, 422)
+        self.assertEqual(self.combine(front, other).status_code, 422)
+        self.assertEqual(self.combine(front, side, other_revision=2).status_code, 409)
+        self.assertEqual(self.combine(front, side, height=-1).status_code, 422)
+        self.user = 2
+        theirs = self.imported()
+        self.assertEqual(self.combine(theirs, side).status_code, 404)
+        self.user = 1
+        before = list(self.folder(front['project_id']).parent.iterdir())
+        (self.folder(side['project_id']) / side['document']['character']['parts'][0]['texture']).unlink()
+        self.assertEqual(self.combine(front, side).status_code, 422)
+        self.assertCountEqual(list(self.folder(front['project_id']).parent.iterdir()), before)
+        self.assertEqual(len(self.client.get(self.root[:-1]).json()['projects']), 3)
+
+    def test_two_view_web_backup_with_colliding_texture_names(self):
+        files = {'project.json': json.dumps({'views': {'height': 399, 'default_view': 'side'}})}
+        with zipfile.ZipFile(io.BytesIO(bundle(rig={**character(), 'facing': 'right'}, actions={'run': action()}))) as z:
+            files.update({'views/side/' + name: z.read(name) for name in z.namelist()})
+        files['views/side/textures/body.png'] = png(color=(9, 108, 90, 255))
+        main = self.imported(extra=files, prefix='actor/')
+        self.assertEqual(main['views']['height'], 399)
+        side = self.client.get(self.root + main['views']['side']).json()
+        self.assertEqual(side['document']['active'], 'run')
+        self.assertNotEqual(main['document']['character']['parts'][0]['texture'], side['document']['character']['parts'][0]['texture'])
+        self.user = 2
+        self.assertEqual(self.client.get(self.root + main['views']['side']).status_code, 404)
+        self.assertEqual(self.client.get(self.root[:-1]).json()['projects'], [])
+        self.user = 1
+        files['views/side/textures/body.png'] = b'broken'
+        self.assertEqual(self.upload(bundle(extra=files)).status_code, 422)
+        del files['views/side/character.json']
+        self.assertEqual(self.upload(bundle(extra=files)).status_code, 422)
+        self.assertEqual(len(list(self.folder(main['project_id']).parent.iterdir())), 2)
+
+
 class Live2DProjectTests(Live2DCase):
     def test_import_stores_textures_by_content_and_keeps_the_original(self):
         project = self.imported(extra={'source.png': png((64, 64)), 'index.html': '<script>1</script>', 'engine.js': 'x'}, prefix='mage/')

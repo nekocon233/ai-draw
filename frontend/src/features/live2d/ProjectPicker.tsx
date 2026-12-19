@@ -58,7 +58,7 @@ export default function ProjectPicker() {
   const fromPicture = (file: File | undefined) => { if (file) void createFrom({ file, preview: URL.createObjectURL(file) }); };
   const duplicate = async (project: ProjectSummary) => { await live2dApi.duplicate(project.project_id).then(() => message.success('已复制'), () => undefined); await refresh(); };
   const remove = (project: ProjectSummary) => modal.confirm({
-    title: `删除“${project.name}”？`, content: '部件贴图和动作会一起删除，不能恢复。', okText: '删除', cancelText: '取消', okButtonProps: { danger: true },
+    title: `删除“${project.name}”？`, content: project.views ? '正面和侧面的部件、贴图和动作会一起删除，不能恢复。' : '部件贴图和动作会一起删除，不能恢复。', okText: '删除', cancelText: '取消', okButtonProps: { danger: true },
     onOk: async () => { await live2dApi.remove(project.project_id); await refresh(); },
   });
 
@@ -83,10 +83,13 @@ export default function ProjectPicker() {
           {jobs.map(job => <JobCard key={job.job_id} job={job} />)}
           {projects?.map(project => (
             <li key={project.project_id}>
-              <button type="button" className="l2d-card" onClick={() => void loadProject(project.project_id)}>
-                <span className="l2d-card-image">{project.thumbnail || project.source_image ? <img src={project.thumbnail ?? project.source_image!} alt="" loading="lazy" /> : <StudioIcon />}</span>
+              <button type="button" className="l2d-card" onClick={() => void loadProject(project.views?.[project.views.default_view] ?? project.project_id)}>
+                <span className={`l2d-card-image${project.views ? ' has-views' : ''}`}>
+                  {project.thumbnail || project.source_image ? <img src={project.thumbnail ?? project.source_image!} alt="" loading="lazy" /> : <StudioIcon />}
+                  {project.views && (project.side_thumbnail ? <img src={project.side_thumbnail} alt="" loading="lazy" /> : <StudioIcon />)}
+                </span>
                 <strong>{project.name}</strong>
-                <small>{project.part_count} 个部件 · {when(project.updated_at)}</small>
+                <small>{project.views ? '正面 + 侧面 · ' : project.view === 'side' ? '侧面 · ' : ''}{project.part_count} 个部件 · {when(project.updated_at)}</small>
               </button>
               <Dropdown trigger={['click']} menu={{
                 items: [{ key: 'copy', label: '复制一份' }, { key: 'remove', label: '删除', danger: true }],

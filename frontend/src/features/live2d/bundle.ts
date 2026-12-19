@@ -1,7 +1,7 @@
 /** 工程包：解开就能播放的网页，也是工程备份，能再导回来。 */
 import engineSource from './engine/engine.js?raw';
 import { textBytes, zipStore, type ZipEntry } from './zip';
-import type { StudioDocument } from './types';
+import type { StudioDocument, ViewName, ViewSettings } from './types';
 
 const bytesOf = async (url: string) => {
   const response = await fetch(url);
@@ -101,7 +101,9 @@ character.json、project.json、actions/、textures/、source.png
 没有 WebGL2 的浏览器会自动改用软件绘制。
 `;
 
-export async function buildBundle({ name, document, baseUrl, sourceUrl }: { name: string; document: StudioDocument; baseUrl: string; sourceUrl: string | null }): Promise<Blob> {
+interface ViewInput { name: string; document: StudioDocument; baseUrl: string; sourceUrl: string | null }
+
+async function viewFiles({ name, document, baseUrl, sourceUrl }: ViewInput, views?: ViewSettings): Promise<ZipEntry[]> {
   const { character, actions, active } = document, paths = new Map<string, string>(), entries: ZipEntry[] = [], inline: Record<string, string> = {};
   // 存储时的贴图名带内容编码，导出时换成部件编号，好认
   for (const part of character.parts) if (!paths.has(part.texture)) paths.set(part.texture, `textures/${part.id}.png`);
@@ -117,7 +119,42 @@ export async function buildBundle({ name, document, baseUrl, sourceUrl }: { name
   const texts: [string, string][] = [
     ['说明.txt', readme(name, actions.map(action => action.label))], ['index.html', page(name, width, height)], ['phaser.html', phaser(name)], ['engine.js', engineSource],
     ['data.js', `window.LIVE2D = ${JSON.stringify({ character: clean, actions: clips, active, textures: inline })};\n`],
-    ['character.json', JSON.stringify(clean)], ['project.json', JSON.stringify({ active, actions: actions.map(action => action.id) })], ...Object.entries(clips).map(([id, action]): [string, string] => [`actions/${id}.json`, JSON.stringify(action)]),
+    ['character.json', JSON.stringify(clean)], ['project.json', JSON.stringify({ active, views, actions: actions.map(action => action.id) })], ...Object.entries(clips).map(([id, action]): [string, string] => [`actions/${id}.json`, JSON.stringify(action)]),
   ];
-  return new Blob([zipStore([...texts.map(([file, text]) => ({ name: file, data: textBytes(text) })), ...entries])], { type: 'application/zip' });
+  return [...texts.map(([file, text]) => ({ name: file, data: textBytes(text) })), ...entries];
+}
+
+// 每面仍是完整的离线网页和工程包，主目录的入口可切换两个网页。
+const chooser = (name: string, first: ViewName) => `<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escape(name)}</title>
+<style>
+body{margin:0;background:#f7f7fb;font:15px sans-serif;color:#252531}
+nav{height:54px;display:flex;align-items:center;justify-content:center;gap:6px}
+button{border:0;padding:7px 18px;background:#fff;border-radius:8px;cursor:pointer;font:inherit}
+button[aria-pressed="true"]{background:#d6336c;color:white}
+iframe{display:block;border:0;width:100%;height:calc(100vh - 54px)}
+</style>
+<nav><button data-view="front">正面</button><button data-view="side">侧面</button></nav>
+<iframe title="角色预览"></iframe>
+<script>
+  const buttons = document.querySelectorAll('button');
+  function show(view) {
+    for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.view === view));
+    document.querySelector('iframe').src = view === 'front' ? 'front.html' : 'views/side/index.html';
+  }
+  for (const b of buttons) b.onclick = () => show(b.dataset.view);
+  show('${first === 'side' ? 'side' : 'front'}');
+</script></html>`;
+
+export async function buildBundle(input: ViewInput, pair?: { current: ViewName; other: ViewInput; settings: ViewSettings }): Promise<Blob> {
+  if (!pair) return new Blob([zipStore(await viewFiles(input))], { type: 'application/zip' });
+  const [main, side] = pair.current === 'front' ? [input, pair.other] : [pair.other, input];
+  const { default_view, height } = pair.settings;
+  const entries = await viewFiles(main, { default_view, height });
+  const index = entries.find(entry => entry.name === 'index.html')!;
+  index.name = 'front.html';
+  entries.push({ name: 'index.html', data: textBytes(chooser(input.name, default_view)) });
+  for (const entry of await viewFiles(side)) entries.push({ name: 'views/side/' + entry.name, data: entry.data });
+  return new Blob([zipStore(entries)], { type: 'application/zip' });
 }

@@ -161,7 +161,21 @@ export interface StudioDocument {
   active: string;
 }
 
+export type ViewName = 'front' | 'side';
+export interface ViewSettings {
+  default_view: ViewName;
+  /** 游戏中缩放为 1 时从头顶到脚底的像素数，null 表示按正面测量。 */
+  height: number | null;
+}
+export interface ProjectViews extends ViewSettings {
+  front: string;
+  side: string;
+}
+
 export interface ProjectSummary {
+  view: ViewName;
+  views: ProjectViews | null;
+  side_thumbnail?: string | null;
   project_id: string;
   name: string;
   revision: number;

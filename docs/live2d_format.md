@@ -12,6 +12,12 @@ actions/idle.json     动作：关键帧，可以有多个
 textures/*.png        每个部件一张透明 PNG，不预乘
 ```
 
+## 正面与侧面
+
+单个朝向仍然独立使用上面的结构。多朝向网页包的根目录放正面，`views/side/` 放侧面。根目录的 `project.json` 增加可选的 `"views": {"default_view": "side", "height": 384}`。默认朝向为 `front` 或 `side`，高度为 1～4096 的整数或 `null`（按正面测量）。正面不设置 `character.facing`，侧面填写 `left` 或 `right`。两面的动作、部件和贴图可以重名。检查单个朝向时将其目录交给 `schema.py`。
+
+Phaser 交付文件把默认朝向放在顶层。另一面的 `character`、`actions`、`default`、`anchor`、`standingHeight` 和 `viewScale` 放在 `alternate` 中。两套贴图的键分别加上 `front/` 和 `side/`，共用顶层 `atlas.frames`。运行时按 `viewScale = 目标身高 / standingHeight` 换算每面的比例，左右翻转绕双脚中点。这里的身高是从静止可见部件估算的头顶到鞋底，过高饰物或垂到地面的道具可能影响估计。
+
 ## 约定
 
 - 坐标是原图的像素，左上角为 (0, 0)，x 向右、y 向下。角度单位是度，顺时针为正。

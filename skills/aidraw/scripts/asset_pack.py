@@ -96,7 +96,8 @@ def cmd_spec_init(args):
             assets[key] = {
                 "path": str(path), "section": section, "kind": "live2d", "status": "generated",
                 "ai": True, "notes": "", "origin": data.get("anchor", [0.5, 1]),
-                "source": {"live2d_project": source.get("project"), "revision": source.get("revision")},
+                "source": {"live2d_project": source.get("project"), "revision": source.get("revision"),
+                           **({"revisions": source["revisions"]} if source.get("revisions") else {})},
             }
             continue
         facts = image_facts(path)
@@ -186,6 +187,24 @@ def check_live2d(path: Path, entry, result: dict) -> list:
         if outside:
             problems.append(f"图集 {width}×{height} 装不下 {len(outside)} 张部件贴图")
     result.update(actions=sorted(data.get("actions", {})), parts=len(data.get("character", {}).get("parts", [])), default=data.get("default"))
+    if data.get("alternate") is not None:
+        frames = data.get("atlas", {}).get("frames", {})
+        views = {}
+        for view in (data, data["alternate"]):
+            if not isinstance(view, dict) or not isinstance(view.get("character"), dict):
+                problems.append("缺少朝向数据")
+                continue
+            character = view["character"]
+            name = "side" if character.get("facing") else "front"
+            parts = character.get("parts", [])
+            if name in views:
+                problems.append("工程中有两个相同的朝向")
+            if view.get("default") not in view.get("actions", {}):
+                problems.append(f"{name} 缺少默认动作")
+            if any(part.get("texture") not in frames for part in parts):
+                problems.append(f"{name} 有部件在图集中找不到贴图")
+            views[name] = {"actions": sorted(view.get("actions", {})), "parts": len(parts)}
+        result.update(views=views, parts=sum(view["parts"] for view in views.values()))
     if entry is not None and entry.get("type") != "live2d":
         problems.append(f"asset pack 里的类型是 {entry.get('type')}，应为 live2d")
     return problems

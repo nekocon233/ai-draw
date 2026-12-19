@@ -582,6 +582,48 @@ class Live2DExportTests(unittest.TestCase):
         rig["bones"] = []
         self.assertEqual(build_bundle(project, textures, None, "")[0]["anchor"], [0.5, 1])
 
+    def test_combined_export_keeps_colliding_actions_and_textures_in_one_atlas(self):
+        front = self.project()
+        side = self.project("l2d_" + "b" * 24, "侧面")
+        game = self.game()
+        views = {"front": front, "side": side, "default_view": "side", "height": 380}
+        for view in ("front", "side"):
+            sample = self.fake.live2d[views[view]]
+            sample.update(views=views, view=view)
+            sample["document"]["character"].update(stage=[-8, -8, 80, 80], source={"width": 64, "height": 64})
+        alternate = self.fake.live2d[side]
+        alternate["revision"] = 3
+        alternate["document"]["character"]["facing"] = "left"
+        alternate["document"]["character"]["parts"][2]["rect"][1] = 15
+        alternate["document"]["actions"][0]["label"] = "侧面待机"
+        alternate["document"]["actions"][1].update(id="run", travel=400)
+        data = io.BytesIO()
+        Image.new("RGBA", (30, 40), (8, 90, 180, 255)).save(data, format="PNG")
+        self.fake.files[alternate["base_url"] + "textures/aa.png"] = data.getvalue()
+        code, result, err = self.run_cli("live2d", "export", side, "--to", str(game), "--key", "both")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(result["project"], front)
+        self.assertEqual(result["revisions"], {"front": 7, "side": 3})
+        folder = game / "public/assets/live2d/both"
+        output = json.loads((folder / "both.json").read_text())
+        self.assertEqual(output["actions"]["idle"]["label"], "侧面待机")
+        self.assertEqual(output["alternate"]["actions"]["idle"]["label"], "待机")
+        self.assertEqual(output["actions"]["run"]["travel"], 400)
+        self.assertEqual(output["alternate"]["default"], "idle")
+        self.assertEqual(set(output["atlas"]["frames"]), {f"{view}/textures/{path}.png" for view in ("front", "side") for path in ("aa","bb")})
+        with Image.open(folder / "both.png") as atlas:
+            for rig, rgb in [(output, (8, 90, 180)), (output["alternate"], (200, 30, 30))]:
+                texture = rig["character"]["parts"][0]["texture"]
+                x, y, _, _ = output["atlas"]["frames"][texture]
+                self.assertEqual(atlas.getpixel((x, y))[:3], rgb)
+                self.assertAlmostEqual(rig["standingHeight"] * rig["viewScale"], 380)
+                self.assertEqual(rig["anchor"], [0.5, round(((55 if rig is output else 45) + 8) / 80, 4)])
+                left, _, width, _ = rig["character"]["stage"]
+                self.assertEqual(left + width / 2, 20)
+                self.assertGreaterEqual(left + width, 72)
+        self.assertEqual(len(json.loads((game / "public/assets/asset-pack.json").read_text())["live2d"]["files"]), 1)
+        self.assertEqual(alternate["document"]["character"]["parts"][0]["texture"], "textures/aa.png")
+
     def test_export_writes_bundle_runtime_pack_and_spec(self):
         project_id, game = self.project(), self.game()
         job = self.root / "art/jobs/mage.jsonl"

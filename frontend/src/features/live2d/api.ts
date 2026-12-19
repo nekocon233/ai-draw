@@ -1,5 +1,5 @@
 import client from '../../api/client';
-import type { ProjectDetail, ProjectSummary, StudioDocument } from './types';
+import type { ProjectDetail, ProjectSummary, StudioDocument, ViewName, ViewSettings } from './types';
 
 export interface RenderResult {
   url: string;
@@ -27,10 +27,12 @@ function form(file: Blob, name: string, fields: Record<string, string> = {}): Fo
 
 export const live2dApi = {
   list: (): Promise<{ projects: ProjectSummary[] }> => client.get('/live2d/projects'),
-  get: (id: string): Promise<ProjectDetail> => client.get(project(id)),
+  get: (id: string, view?: ViewName): Promise<ProjectDetail> => client.get(project(id), { params: { view } }),
   original: (id: string): Promise<{ document: StudioDocument }> => client.get(`${project(id)}/original`),
   importBundle: (file: File): Promise<ProjectDetail> => client.post('/live2d/projects/import', form(file, file.name), multipart),
-  save: (id: string, body: { revision: number; name?: string; document?: StudioDocument }): Promise<ProjectSummary> => client.put(project(id), body),
+  save: (id: string, body: { revision: number; name?: string; document?: StudioDocument; view_settings?: ViewSettings }): Promise<ProjectSummary> => client.put(project(id), body),
+  combine: (id: string, body: ViewSettings & { name: string; revision: number; other_id: string; other_revision: number }): Promise<ProjectDetail> =>
+    client.post(`${project(id)}/combine`, body),
   duplicate: (id: string): Promise<ProjectSummary> => client.post(`${project(id)}/duplicate`),
   remove: (id: string): Promise<{ success: boolean }> => client.delete(project(id)),
   uploadTexture: (id: string, part: string, image: Blob): Promise<{ texture: string; width: number; height: number }> =>

@@ -48,6 +48,9 @@ class Bundle:
     textures: dict[str, bytes]  # 工程包里的路径 → PNG
     source: Optional[bytes] = None
     active: Optional[str] = None
+    side: Optional["Bundle"] = None
+    default_view: str = "front"
+    height: Optional[int] = None
 
 
 def new_project_id() -> str:
@@ -176,27 +179,49 @@ def read_bundle(data: bytes) -> Bundle:
                 raise ProjectError(f"{name} 太大", status_code=413)
             return data
 
-        character = _read_json(content("character.json", MAX_JSON_BYTES), "character.json")
-        problems = check_character(character)
-        if problems:
-            raise ProjectError("角色数据有问题，没有导入", problems)
-        actions = []
-        for name in sorted(files):
-            if re.fullmatch(r"actions/[A-Za-z0-9_-]{1,60}\.json", name):
-                action = _read_json(content(name, MAX_JSON_BYTES), name)
-                if isinstance(action, dict):
-                    actions.append({**action, "id": Path(name).stem, "label": str(action.get("label") or Path(name).stem)[:40]})
-        textures = {}
-        for path in {part["texture"] for part in character["parts"]}:
-            if path not in files:
-                raise ProjectError(f"工程包里缺少贴图 {path}")
-            textures[path] = content(path, MAX_IMAGE_BYTES)
-        source = content("source.png", MAX_IMAGE_BYTES) if "source.png" in files else None
-        extra = _read_json(content("project.json", MAX_JSON_BYTES), "project.json") if "project.json" in files else {}
-        extra = extra if isinstance(extra, dict) else {}
-        order = {name: index for index, name in enumerate(extra.get("actions") or []) if isinstance(name, str)} if isinstance(extra.get("actions"), list) else {}
-        actions.sort(key=lambda action: order.get(action["id"], len(order)))
-    return Bundle(character, actions, textures, source, extra.get("active") if isinstance(extra.get("active"), str) else None)
+        def read_view(prefix: str) -> tuple[Bundle, dict]:
+            if prefix + "character.json" not in files:
+                raise ProjectError("工程包里缺少侧面的 character.json")
+            character = _read_json(content(prefix + "character.json", MAX_JSON_BYTES), "character.json")
+            problems = check_character(character)
+            if problems:
+                raise ProjectError("角色数据有问题，没有导入", problems)
+            actions = []
+            for path in sorted(files):
+                if not path.startswith(prefix):
+                    continue
+                name = path[len(prefix):]
+                if re.fullmatch(r"actions/[A-Za-z0-9_-]{1,60}\.json", name):
+                    action = _read_json(content(path, MAX_JSON_BYTES), name)
+                    if isinstance(action, dict):
+                        actions.append({**action, "id": Path(name).stem, "label": str(action.get("label") or Path(name).stem)[:40]})
+            textures = {}
+            for path in {part["texture"] for part in character["parts"]}:
+                if prefix + path not in files:
+                    raise ProjectError(f"工程包里缺少贴图 {path}")
+                textures[path] = content(prefix + path, MAX_IMAGE_BYTES)
+            source = content(prefix + "source.png", MAX_IMAGE_BYTES) if prefix + "source.png" in files else None
+            extra = _read_json(content(prefix + "project.json", MAX_JSON_BYTES), "project.json") if prefix + "project.json" in files else {}
+            extra = extra if isinstance(extra, dict) else {}
+            order = {name: index for index, name in enumerate(extra.get("actions") or []) if isinstance(name, str)} if isinstance(extra.get("actions"), list) else {}
+            actions.sort(key=lambda action: order.get(action["id"], len(order)))
+            return Bundle(character, actions, textures, source, extra.get("active") if isinstance(extra.get("active"), str) else None), extra
+
+        main, meta = read_view("")
+        if "views" in meta:
+            settings = meta["views"]
+            if not isinstance(settings, dict) or settings.get("default_view") not in ("front", "side"):
+                raise ProjectError("工程包的默认朝向不正确")
+            height = settings.get("height")
+            if height is not None and (type(height) is not int or not 1 <= height <= 4096):
+                raise ProjectError("游戏身高应在 1～4096 像素之间")
+            main.side, _ = read_view("views/side/")
+            if main.character.get("facing") or not main.side.character.get("facing"):
+                raise ProjectError("工程包需要一个正面和一个侧面")
+            main.default_view, main.height = settings["default_view"], height
+        elif "views/side/character.json" in files:
+            raise ProjectError("工程包缺少多朝向设置")
+        return main
 
 
 def unpack(folder: Path, bundle: Bundle) -> tuple[dict, Optional[str]]:

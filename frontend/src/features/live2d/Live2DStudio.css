@@ -471,3 +471,18 @@ input.l2d-name { width: 240px; border: 1px solid var(--l2d-accent); background: 
 .l2d-action-foot > .l2d-muted { flex: 1; overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 .l2d-action-run p { margin-bottom: 8px; }
 .l2d-action-form.is-compact .l2d-action-loop { grid-column: auto; align-self: end; height: 24px; }
+
+/* 正面与侧面共用一张工程卡，可分别编辑。 */
+.l2d-views, .l2d-add-view { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.l2d-add-view { border: 1px solid var(--l2d-line-strong) !important; border-radius: 8px; padding: 5px 9px !important; font-size: 12px !important; }
+.l2d-add-view:hover { color: var(--l2d-accent-text) !important; background: var(--l2d-soft) !important; }
+.l2d-card-image.has-views, .l2d-view-pair, .l2d-view-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.l2d-card-image.has-views img { width: 100%; height: 160px; }
+.l2d-view-pair, .l2d-view-settings { gap: 12px; margin: 14px 0; }
+.l2d-view-pair > div { display: grid; justify-items: center; gap: 4px; background: var(--l2d-field); border-radius: 10px; padding: 12px; }
+.l2d-view-pair img, .l2d-view-pair > div > span { display: grid; place-items: center; object-fit: contain; height: 152px; max-width: 100%; color: var(--l2d-muted); }
+.l2d-view-pair small { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--l2d-muted); }
+.l2d-view-settings .ant-input-number, .l2d-dialog .l2d-field-block > .ant-select { width: 100%; }
+@media (max-width: 820px) {
+  .l2d-add-view span:not(.anticon), .l2d-topbar:has(.l2d-views) .l2d-brand { display: none; }
+}

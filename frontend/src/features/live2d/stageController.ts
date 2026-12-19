@@ -97,7 +97,7 @@ export class StageController {
     this.onStatus({ phase: 'loading', renderer: null });
     try {
       const player = await MeshPlayer.create(this.canvas, this.character, this.action, path => this.baseUrl + path, { autoplay: false, pixelRatio: 1 });
-      if (this.disposed) { player.destroy(); return; }
+      if (this.disposed || useStudio.getState().project?.base_url !== this.baseUrl) { player.destroy(); return; }
       this.player = player;
       stage.player = player;
       this.catchUp();
@@ -138,6 +138,8 @@ export class StageController {
   }
 
   private follow(now: ReturnType<typeof useStudio.getState>, old: ReturnType<typeof useStudio.getState>) {
+    // Zustand 先通知，React 随后才卸载旧画布。旧播放器不能用自己的目录加载另一面的贴图。
+    if (now.project?.base_url !== this.baseUrl) return;
     this.dirty = true;
     if (now.playing !== old.playing) this.sharpen();
     // 不循环播放时停在末尾，再按播放要从头来
@@ -180,6 +182,7 @@ export class StageController {
   private tick = (now: number) => {
     if (this.disposed) return;
     const state = useStudio.getState(), delta = Math.min(.1, (now - this.before) / 1000) * state.speed;
+    if (state.project?.base_url !== this.baseUrl) return;
     this.before = now;
     let { time } = clock.get();
     if (state.playing) {

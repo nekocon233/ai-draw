@@ -9,6 +9,7 @@ import Inspector from './Inspector';
 import PartsPanel from './PartsPanel';
 import ProjectMenu from './ProjectMenu';
 import ProjectPicker from './ProjectPicker';
+import ViewControls from './ViewControls';
 import { useJobs } from './create/jobStore';
 import { jobsApi } from './create/jobsApi';
 import type { StageController } from './stageController';
@@ -83,7 +84,7 @@ function TopBar() {
       <Tooltip title={back.label}>
         <button type="button" className="l2d-home" aria-label={`Live2D Studio，${back.label}`} onClick={() => void go(back.target)}><StudioIcon className="l2d-logo" /><strong className="l2d-brand">Live2D Studio</strong></button>
       </Tooltip>
-      {ready && <><span className="l2d-slash" aria-hidden="true">/</span><ProjectName /></>}
+      {ready && <><span className="l2d-slash" aria-hidden="true">/</span><ProjectName /><ViewControls /></>}
       {creating && <><span className="l2d-slash" aria-hidden="true">/</span><span className="l2d-crumb">{jobName ?? '从图片新建'}</span></>}
       <span className="l2d-spacer" />
       {creating && <button type="button" className="l2d-bar-button" onClick={() => void go('projects')}><FolderOpenOutlined aria-hidden="true" /> 全部工程</button>}

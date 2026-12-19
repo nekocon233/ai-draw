@@ -251,6 +251,17 @@ class Live2DProject(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False, index=True)
 
 
+class Live2DViewSet(Base):
+    """一个多朝向工程只有一张工程卡。正面是主记录，两套素材分别使用已有的工程存储和任务接口。"""
+    __tablename__ = "live2d_view_sets"
+
+    front_id = Column(String(40), ForeignKey("live2d_projects.project_id", ondelete="CASCADE"), primary_key=True)
+    side_id = Column(String(40), ForeignKey("live2d_projects.project_id", ondelete="CASCADE"), unique=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    default_view = Column(String(8), nullable=False, default="front")
+    height = Column(Integer, nullable=True)  # 游戏中比例为 1 的角色身高，空值按正面自动测量
+
+
 class Live2DJob(Base):
     """从图片做成 Live2D 工程的任务，以及重画单个部件的任务。重活由主机上的制作服务领走（tools/live2d_worker）"""
     __tablename__ = "live2d_jobs"
