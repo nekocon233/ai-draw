@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Tooltip } from 'antd';
 import { ColumnWidthOutlined, RightOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { clock } from './clock';
 import { channelValues, clampTo, decimalsOf, fieldKey, fixed, panelModels, stepOf, widerThan, type FieldModel } from './document';
 import ExpressionBar from './ExpressionBar';

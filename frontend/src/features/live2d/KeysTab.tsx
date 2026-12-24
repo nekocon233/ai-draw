@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Dropdown, Tooltip } from 'antd';
+import { Dropdown } from 'antd';
 import { CopyOutlined, DeleteOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { addKeys, changeKeys, deleteKey } from './actions';
 import { clock } from './clock';
 import { clampTo, decimalsOf, fieldModel, findAction, fixed, stepOf } from './document';

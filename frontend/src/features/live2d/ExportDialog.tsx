@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { App, Button, Modal, Progress, Select, Spin } from 'antd';
 import { AppstoreOutlined, DownloadOutlined, FileImageOutlined, GifOutlined, GlobalOutlined, PictureOutlined, SelectOutlined, VideoCameraOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { live2dApi, type RenderResult } from './api';
 import { clock } from './clock';
 import { findAction } from './document';
@@ -133,7 +134,11 @@ export default function ExportDialog({ onClose }: { onClose: () => void }) {
               {format !== 'png' && <label className="l2d-field"><span>画面</span><Select value={tight} disabled={Boolean(work)} onChange={setTight} options={[{ value: true, label: '贴着角色裁切' }, { value: false, label: '保留整个画布' }]} /></label>}
               <div className="l2d-field"><span>背景</span><div className="l2d-colors">
                 {format !== 'mp4' && <button type="button" className="is-clear" aria-label="透明" aria-pressed={clear} disabled={Boolean(work)} onClick={() => setClear(true)} />}
-                {COLORS.map(item => <button key={item.value} type="button" aria-label={item.label} title={item.label} aria-pressed={color === item.value} disabled={Boolean(work)} style={{ background: item.value }} onClick={() => { setBackground(item.value); setClear(false); }} />)}
+                {COLORS.map(item => (
+                  <Tooltip key={item.value} title={item.label}>
+                    <button type="button" aria-label={item.label} aria-pressed={color === item.value} disabled={Boolean(work)} style={{ background: item.value }} onClick={() => { setBackground(item.value); setClear(false); }} />
+                  </Tooltip>
+                ))}
                 <input type="color" aria-label="自选颜色" value={background} disabled={Boolean(work)} onChange={event => { setBackground(event.target.value); setClear(false); }} />
               </div></div>
             </>

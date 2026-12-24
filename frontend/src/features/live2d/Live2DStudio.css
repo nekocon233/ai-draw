@@ -52,6 +52,7 @@
 /* 只管自己写的按钮。antd 的按钮和开关（也是 button）要留着边框、底槽和红色的“删除”。:where 让优先级和原来一样 */
 .l2d button:where(:not(.ant-btn, .ant-switch)) { border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .l2d button:disabled { cursor: default; opacity: .4; }
+.l2d-tip-target { touch-action: manipulation; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 .l2d :where(a, button, input, [tabindex]):focus-visible { outline: 2px solid var(--l2d-accent); outline-offset: 1px; }
 .l2d h1 { font-weight: 700; }
 .l2d h2, .l2d h3 { font-size: 13px; font-weight: 600; }

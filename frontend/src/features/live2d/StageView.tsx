@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Dropdown, Spin, Tooltip } from 'antd';
+import { Dropdown, Spin } from 'antd';
 import { AimOutlined, BgColorsOutlined, CompressOutlined, ExpandOutlined, MinusOutlined, PlusOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { BoneIcon, CursorIcon, HandIcon, MeshIcon, SoloIcon } from './icons';
 import { StageController, type StageStatus } from './stageController';
 import { findPart } from './document';

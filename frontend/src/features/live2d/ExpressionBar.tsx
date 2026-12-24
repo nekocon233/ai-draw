@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Input, Modal, Tooltip } from 'antd';
+import { Input, Modal } from 'antd';
 import { CloseOutlined, PlusOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { freeExpressionId, removeExpression, saveExpression } from './edits';
 import { useStudio } from './store';
 import type { Character, Values } from './types';

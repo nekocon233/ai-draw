@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { App, ConfigProvider, Tooltip } from 'antd';
+import { App, ConfigProvider } from 'antd';
 import { CheckCircleOutlined, CloseOutlined, ExclamationCircleOutlined, ExportOutlined, FolderOpenOutlined, SyncOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { addKeys, deleteKey } from './actions';
 import { live2dApi } from './api';
 import { clock } from './clock';

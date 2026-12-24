@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { Input, Tooltip } from 'antd';
+import { Input } from 'antd';
 import { EyeInvisibleOutlined, EyeOutlined, FolderOutlined, RightOutlined, SearchOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { matchesPart, partTree } from './document';
 import { placePart, setPartsHidden } from './edits';
 import { useDocument, useStudio } from './store';
@@ -105,7 +106,7 @@ export default function PartsPanel({ baseUrl }: { baseUrl: string }) {
       </div>
       <footer className="l2d-panel-foot">
         <span>{visible} / {total} 显示</span>
-        <Tooltip title={visible === total ? '没有隐藏的部件' : undefined}>
+        <Tooltip title={visible === total ? '没有隐藏的部件' : '显示所有隐藏的部件'}>
           <button type="button" className="l2d-link" disabled={visible === total} onClick={() => edit('全部显示', document => setPartsHidden(document, document.character.parts.map(part => part.id), false))}>全部显示</button>
         </Tooltip>
       </footer>

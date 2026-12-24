@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { Select, Tooltip } from 'antd';
+import { Select } from 'antd';
 import { CaretRightFilled, FlagOutlined, PauseOutlined, RetweetOutlined, RobotOutlined, StepBackwardOutlined, StepForwardOutlined, TableOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import ActionMenu from './ActionMenu';
 import { changeKeys, dragKey } from './actions';
 import { clock } from './clock';
@@ -154,7 +155,9 @@ export default function TimelineBar() {
           <span className="l2d-time"><span ref={readout}>00.00</span> / {formatSeconds(duration)}</span>
         </div>
         {pending
-          ? <button type="button" className={`l2d-ai-chip${pending.status === 'review' ? ' is-waiting' : ''}`} onClick={() => useJobs.getState().viewAction(pending.job_id)} title="打开这个 AI 任务"><RobotOutlined aria-hidden="true" /><strong>{pending.name}</strong><span>{actionStatusText(pending)}</span></button>
+          ? <Tooltip title="打开这个 AI 任务">
+              <button type="button" className={`l2d-ai-chip${pending.status === 'review' ? ' is-waiting' : ''}`} onClick={() => useJobs.getState().viewAction(pending.job_id)}><RobotOutlined aria-hidden="true" /><strong>{pending.name}</strong><span>{actionStatusText(pending)}</span></button>
+            </Tooltip>
           : <span className="l2d-curve-name" title={model?.title}>{model?.title ?? '这个动作还没有关键帧'}</span>}
         <div className="l2d-transport-group">
           <Select size="small" className="l2d-action-select" aria-label="动作" value={action.id} popupMatchSelectWidth={false} onChange={setActive} options={studio.actions.map(item => ({ value: item.id, label: item.label }))} />

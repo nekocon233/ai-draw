@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import Tooltip from './StudioTooltip';
 import { changeKeys, deleteKey, dragKey } from './actions';
 import { clock } from './clock';
 import { newGesture } from './history';
@@ -97,13 +98,13 @@ export default function DopeSheet({ action, character }: { action: Action; chara
       <div className="l2d-dope-body">
         {names.map(name => (
           <div key={name} className={`l2d-dope-row${field?.[0] === name ? ' is-current' : ''}`}>
-            <button type="button" className="l2d-dope-name" title={label(name)} onClick={() => setField([name, 0])}>{label(name)}</button>
+            <Tooltip title={label(name)}><button type="button" className="l2d-dope-name" onClick={() => setField([name, 0])}>{label(name)}</button></Tooltip>
             <div className="l2d-dope-track" onPointerDown={scrub}>{(action.channels[name] as number[][]).map((row, index) => diamond(name, row[0], index))}</div>
           </div>
         ))}
         {waves.map(name => (
           <div key={name} className="l2d-dope-row is-wave">
-            <button type="button" className="l2d-dope-name" title={label(name)} onClick={() => setField([name, 0])}>{label(name)}</button>
+            <Tooltip title={label(name)}><button type="button" className="l2d-dope-name" onClick={() => setField([name, 0])}>{label(name)}</button></Tooltip>
             <div className="l2d-dope-track" onPointerDown={scrub}><span>循环的波形，加关键帧后转成关键帧</span></div>
           </div>
         ))}

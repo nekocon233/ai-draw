@@ -1,6 +1,7 @@
 import { useId, useRef, useState, type ReactNode } from 'react';
-import { App, Switch, Tooltip } from 'antd';
+import { App, Switch } from 'antd';
 import { DownloadOutlined, DownOutlined, EditOutlined, HighlightOutlined, LoadingOutlined, UploadOutlined, UpOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { useJobs } from './create/jobStore';
 import { working } from './create/plan';
 import { findPart, fixed, groupOf } from './document';

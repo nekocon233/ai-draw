@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { App, Input, InputNumber, Modal, Segmented, Select, Spin, Tooltip } from 'antd';
+import { App, Input, InputNumber, Modal, Segmented, Select, Spin } from 'antd';
 import { PlusOutlined, SettingOutlined } from '@ant-design/icons';
+import Tooltip from './StudioTooltip';
 import { live2dApi } from './api';
 import { useStudio } from './store';
 import type { ProjectSummary, ViewName } from './types';

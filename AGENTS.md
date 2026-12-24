@@ -11,6 +11,14 @@
 - Deployment removes only `frontend-dist`. Preserve `postgres_data`, `uploads-data`, and `huggingface-cache` unless the user explicitly requests destructive cleanup.
 - Manual production testing is normally performed at `https://aidraw.nekocon.cn/`.
 
+## Creative feedback and film production
+
+- When the user points out a problem, first identify the workflow decision that allowed it and how to prevent a repeat. Keep the work itself unchanged unless the user asks for a revision. Answer questions about available tools or process without taking them as requests to create assets, change settings or start a job.
+- For films, animation and feedback on creative stages, read [film-preproduction](.agents/skills/film-preproduction/SKILL.md) and check the film's review record before planning, writing production scripts or selecting tools. This applies across image generation, ai-draw, Blender, local scripts and other sessions.
+- “Make a 3D video” specifies a goal. For a new film, draw the 2D concept art, character designs and front/profile/back sheets, environment concept and layout first. Stop for user approval A before storyboarding. Stop for B on the storyboard before any 3D build, including test scripts and turnarounds. Stop for C on matching static shots before animation, voice work or video generation. Check the actual version and the user's decision at each handoff. Never default to self-approval or treat a pending question as consent. Honor explicit, scoped exceptions and standalone requests without expanding them.
+- At stage 06, including rebuilds, follow [asset selection](.agents/skills/film-preproduction/references/asset-first.md) before writing or running modeling scripts, invoking generators or building a scene. Check supplied and local assets and prior approved methods, search externally for gaps when allowed, then report the chosen source and reuse, adaptation or new-build rationale per component. Prioritize mature editable head, body and hand meshes for character close-ups. Code reuse alone does not count as mesh reuse. Verify the chosen assets in the saved project and key shots at C.
+- For character modeling, likeness feedback and revisions, follow [character close-up checks](.agents/skills/film-preproduction/references/character-closeups.md). Compare the original art, selected features and demanding shots. Check shared defects before offering variants and recheck prior decisions after edits. A local choice or compliment never approves the whole film stage.
+
 ## Project Overview
 
 - ai-draw is a browser-based AI image/video generation and asset-processing workspace.
