@@ -30,8 +30,12 @@ flowchart LR
 
 ## 任务与兼容性
 
-仍只允许一个生成任务占用运行槽位，以兼容现有 ComfyUI 执行方式；本次没有引入多进程队列。
+生成任务池默认单槽，配置 `COMFYUI_EXTRA_NODES` 接入多卡（如局域网 RTX 4090）后按可用 ComfyUI 节点数动态开放并发槽位（同会话与同消息仍互斥，云端 API 工作流不占 GPU 卡槽）。详见 `docs/remote_gpu_node.md`。
 
+- `ComfyUIService` 按工作流缓存只读模板并深拷贝副本，消除并发切换竞态；`ComfyUINodePool` 维护每张卡的独立连接、单卡互斥、健康与 `gpu-broker` 显存/游戏/外部高负载/租约避让，以及远端断连或 OOM 时自动冷却并回退本机兜底节点。
+- 多图批量请求（如 Qwen `count > 1`）预先按 `round_seeds` 分配好每个索引的种子，在多卡间拆卡并行采样；最终按逻辑索引排序落库，保证结果与种子顺序严格对应。
+- `/api/service/nodes`、`/api/service/nodes/{id}/toggle` 与 `/api/service/nodes/{id}/free` 提供实时节点状态、一键暂停/恢复（持久化到 `uploads/.system/comfyui_nodes.json`）与手动清显存；`service_nodes` 通过公共 WebSocket 字段广播。
+- `/api/agent/slot` 保持单卡字段兼容，多卡有空余槽位时返回 `busy: false` 让 `aidraw` CLI 可直接并发占用空闲显卡。
 - 任务占位在首次 await 之前完成。
 - 停止请求验证用户归属；可选 `task_id` 防止旧页面停止同一用户的新任务。
 - 停止操作不能打断结果提交；取消后先把已完成的图片和种子追加落库，保留旧结果，再发布 `generation_cancelled`。取消快照携带本次已完成的结果，刷新与断线恢复从数据库补拉。
@@ -62,7 +66,7 @@ flowchart LR
 - `App.tsx` 保留应用布局、认证入口和主题管理。
 - `features/generation/useGenerationConnection.ts` 管理初始化加载和 WebSocket 订阅。
 - `features/generation/events.ts` 是可脱离 React 测试的事件处理器，依赖窄状态接口，过滤旧任务和无归属事件。
-- `features/generation/slice.ts` 集中管理开始、结束、停止和结果补拉。revision 防止迟到的旧请求覆盖新任务状态。
+- `features/generation/slice.ts` 以 `activeTasksBySession` 按会话独立追踪并发任务，并将当前选中会话投影到 `isGenerating` / `currentGeneratingMessageId` / `currentGenerationTaskId` / `generationProgress`，支持切换会话同时提交新任务、独立停止、切回自动回放实时预览图及 `initial_state.active_tasks` 多任务断线恢复。侧边栏为后台运行中的会话显示「生成中」标记，并在配置多节点时于左下角显示 `GpuNodesControl` 状态与 4090 一键开关。
 - 输入栏通过 `composerSessionId` 与加载状态确认内容归属。仅恢复成功的当前会话可自动保存；按会话排队写入，读取前完成待保存请求，保存失败暂存内存以便重试。加载失败显示重试入口，不回写空白默认值。配置接口只读恢复旧输入：已保存内容（包括主动清空）优先，其次取当前类型的草稿镜像，确实缺失时才取同类型最后一条用户消息；保留图片／视频草稿、空参考图和取消预设记录。
 - 聊天消息类型统一使用 `types/models.ts`；旧 `types/store.ts` 转为活动 store 类型的兼容导出。
 - 助手消息的 `mediaSeeds` 以结果地址为键记录种子（`utils/generationSeed.ts`），编辑或移除占位后不会错位；保存时按图片顺序还原为 `seeds`。

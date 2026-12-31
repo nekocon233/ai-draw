@@ -9,6 +9,7 @@ from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from server.agent_bridge import gates as gate_rules
@@ -16,7 +17,16 @@ from server.agent_bridge.uploads import AgentUploadError, MAX_UPLOAD_BYTES, stor
 from server.ai_draw_service import AIDrawService, get_ai_draw_service
 from server.auth import get_current_user
 from server.database import get_db
-from server.models import ChatMessage, ChatSession, GeneratedImage, ReviewGate, User
+from server.models import (
+    AGENT_GROUP_KEY,
+    AGENT_GROUP_NAME,
+    ChatMessage,
+    ChatSession,
+    ChatSessionGroup,
+    GeneratedImage,
+    ReviewGate,
+    User,
+)
 from utils.media_file_references import canonical_upload_url, user_owns_media_path
 
 router = APIRouter(prefix="/agent")
@@ -123,26 +133,58 @@ def agent_me(current_user: User = Depends(get_current_user)) -> dict:
 
 @router.get("/slot")
 def agent_slot(
+    workflow: str = Query(default="qwen_image_21_t2i"),
     current_user: User = Depends(get_current_user),
     service: AIDrawService = Depends(get_ai_draw_service),
 ) -> dict:
-    """Whether the single generation slot is free; another user's task shows only as busy."""
-    active = service.generation.tasks.active
-    if active is None:
-        return {"busy": False}
-    context = active.context
-    if context.user_id != current_user.id:
-        return {"busy": True, "mine": False}
-    return {
+    """Whether a ComfyUI generation slot is free; supports multi-card capacity while keeping legacy fields."""
+    tasks = service.generation.tasks
+    active_count, capacity = tasks.pool_occupancy(workflow)
+    own_tasks = [
+        {
+            "task_id": task.context.task_id,
+            "session_id": task.context.session_id,
+            "message_id": task.context.message_id,
+            "workflow": task.context.workflow,
+            "phase": task.phase,
+            "artifact_count": len(task.artifacts),
+        }
+        for task in tasks.active_for_user(current_user.id)
+    ]
+    if active_count < capacity:
+        if capacity <= 1 and active_count == 0:
+            return {"busy": False}
+        return {
+            "busy": False,
+            "active_count": active_count,
+            "capacity": capacity,
+            "active_tasks": own_tasks,
+        }
+    primary_active = tasks.active_for_user(current_user.id)[-1] if own_tasks else tasks.active
+    if primary_active is None or primary_active.context.user_id != current_user.id:
+        if capacity <= 1:
+            return {"busy": True, "mine": False}
+        return {
+            "busy": True,
+            "mine": False,
+            "active_count": active_count,
+            "capacity": capacity,
+            "active_tasks": own_tasks,
+        }
+    context = primary_active.context
+    result = {
         "busy": True,
         "mine": True,
         "task_id": context.task_id,
         "session_id": context.session_id,
         "message_id": context.message_id,
         "workflow": context.workflow,
-        "phase": active.phase,
-        "artifact_count": len(active.artifacts),
+        "phase": primary_active.phase,
+        "artifact_count": len(primary_active.artifacts),
     }
+    if capacity > 1 or len(own_tasks) > 1:
+        result.update(active_count=active_count, capacity=capacity, active_tasks=own_tasks)
+    return result
 
 
 @router.get("/tasks/{task_id}")
@@ -157,6 +199,36 @@ def agent_task(
     return snapshot
 
 
+def ensure_agent_group(db: Session, user_id: int) -> ChatSessionGroup:
+    """Return this user's built-in Agent folder, creating it collapsed on first agent session."""
+    group = db.query(ChatSessionGroup).filter(
+        ChatSessionGroup.user_id == user_id,
+        ChatSessionGroup.system_key == AGENT_GROUP_KEY,
+    ).first()
+    if group is not None:
+        return group
+    group = ChatSessionGroup(
+        user_id=user_id,
+        name=AGENT_GROUP_NAME,
+        system_key=AGENT_GROUP_KEY,
+        is_pinned=False,
+        is_collapsed=True,
+    )
+    try:
+        with db.begin_nested():
+            db.add(group)
+            db.flush()
+        return group
+    except IntegrityError:
+        existing = db.query(ChatSessionGroup).filter(
+            ChatSessionGroup.user_id == user_id,
+            ChatSessionGroup.system_key == AGENT_GROUP_KEY,
+        ).first()
+        if existing is None:
+            raise
+        return existing
+
+
 @router.post("/sessions")
 async def create_agent_session(
     request: AgentSessionRequest,
@@ -164,15 +236,17 @@ async def create_agent_session(
     service: AIDrawService = Depends(get_ai_draw_service),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Same defaults as a UI session, but an empty composer instead of one prefilled from agent prompts."""
+    """Same defaults as a UI session, placed in the user's built-in Agent folder without forcing it open."""
     from utils.config_loader import get_config
 
     defaults = get_config().workflow_defaults
     workflow = defaults.current_workflow_type
+    agent_group = ensure_agent_group(db, current_user.id)
     session = ChatSession(
         session_id=f"session-{uuid.uuid4()}",
         user_id=current_user.id,
         title=request.title.strip() or "Agent",
+        group_id=agent_group.id,
         config_workflow=workflow,
         config_prompt="",
         config_lora_prompt=defaults.get_workflow_parameter_default(workflow, "lora_prompt"),
@@ -184,7 +258,12 @@ async def create_agent_session(
     db.commit()
     db.refresh(session)
     service.events.user(current_user.id, "agent_session", {"reason": "session_created", "session_id": session.session_id})
-    return {"session_id": session.session_id, "title": session.title, "created_at": _ms(session.created_at)}
+    return {
+        "session_id": session.session_id,
+        "title": session.title,
+        "group_id": session.group_id,
+        "created_at": _ms(session.created_at),
+    }
 
 
 @router.post("/uploads")

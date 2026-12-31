@@ -1,213 +1,210 @@
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import copy
+import json
 import os
 import random
-import tempfile
+from typing import Any, Optional
 
 from comfy_api_simplified import ComfyWorkflowWrapper
 
+from comfyui.node_pool import ComfyUINodePool
 from comfyui.structures.comfyui_request_state import ComfyUIRequestState
-from utils.thread_runner import ThreadRunner
 from utils.config_loader import get_config
+from utils.thread_runner import ThreadRunner
+
+_ctx_workflow_type: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("comfyui_workflow_type", default=None)
+_ctx_task_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("comfyui_task_id", default=None)
+_ctx_parent_runner: contextvars.ContextVar[Any] = contextvars.ContextVar("comfyui_parent_runner", default=None)
+
+
+@contextlib.contextmanager
+def comfyui_execution_context(*, workflow_type: Optional[str] = None, task_id: Optional[str] = None, parent_runner=None):
+    """Bind per-coroutine workflow/task identity so concurrent tasks never race on shared service state."""
+    tokens = []
+    if workflow_type is not None:
+        tokens.append((_ctx_workflow_type, _ctx_workflow_type.set(workflow_type)))
+    if task_id is not None:
+        tokens.append((_ctx_task_id, _ctx_task_id.set(task_id)))
+    if parent_runner is not None:
+        tokens.append((_ctx_parent_runner, _ctx_parent_runner.set(parent_runner)))
+    try:
+        yield
+    finally:
+        for var, token in reversed(tokens):
+            var.reset(token)
 
 
 class ComfyUIService:
-    """
-    ComfyUI服务类，封装了ComfyUI的工作流和请求处理逻辑。
-    """
+    """ComfyUI 服务门面：无状态工作流模板缓存 + 可选多节点池调度。"""
 
-    def __init__(self, request):
-
+    def __init__(self, request, pool: Optional[ComfyUINodePool] = None):
         self.request = request
+        self.pool = pool
 
         self.workflow = None
-        self.temp_workflow_file = None  # 存储临时工作流文件路径
+        self.temp_workflow_file = None  # 保留只读/兼容字段（不再写共享临时文件）
+        self._templates: dict[str, dict] = {}
 
-        # 从配置加载工作流配置
         config = get_config()
         workflow_defaults = config.workflow_defaults
-        
-        # 工作流配置文件映射 - 直接从配置读取
         self.workflow_configs = workflow_defaults.workflow_files
-
-        # 当前工作流类型 - 从配置读取
         self.current_workflow_type = workflow_defaults.current_workflow_type
-
-        # 获取配置文件路径 - 从配置读取
         self.config_dir = config.paths.workflows
 
-        # 初始化默认工作流
         self.load_workflow(self.current_workflow_type)
 
-    def load_workflow(self, workflow_type):
-        """
-        加载指定类型的工作流配置
-
-        参数:
-            workflow_type (str): 工作流类型
-        """
+    def _read_template(self, workflow_type: str) -> dict:
+        if workflow_type in self._templates:
+            return self._templates[workflow_type]
         if workflow_type not in self.workflow_configs:
-            raise ValueError(f"[ComfyUIService] 未知的工作流类型: {workflow_type}，可用类型: {list(self.workflow_configs.keys())}")
-
+            raise ValueError(
+                f"[ComfyUIService] 未知的工作流类型: {workflow_type}，可用类型: {list(self.workflow_configs.keys())}"
+            )
         config_file = self.workflow_configs[workflow_type]
         workflow_path = os.path.join(self.config_dir, config_file)
-
-        # 检查配置文件是否存在
         if not os.path.exists(workflow_path):
             raise FileNotFoundError(f"[ComfyUIService] 工作流配置文件不存在: {workflow_path}")
 
-        try:
-            # 清理之前的临时文件
-            self._cleanup_temp_file()
-
-            # 读取原始工作流文件内容
-            content = None
-            encodings_to_try = ['utf-8', 'gbk']
-
-            for encoding in encodings_to_try:
-                try:
-                    with open(workflow_path, 'r', encoding=encoding) as file:
-                        content = file.read()
-                    print(f"[ComfyUIService] 成功使用 {encoding} 编码读取工作流文件")
-                    break
-                except UnicodeDecodeError:
-                    continue
-
-            if content is None:
-                raise Exception("无法读取工作流文件")
-
-            # 创建临时文件并自适应编码
-            temp_file_created = False
-            encodings_for_temp = ['utf-8', 'gbk']
-
-            for temp_encoding in encodings_for_temp:
-                try:
-                    # 创建临时文件
-                    temp_fd, self.temp_workflow_file = tempfile.mkstemp(suffix='.json', text=True)
-                    with os.fdopen(temp_fd, 'w', encoding=temp_encoding) as temp_file:
-                        temp_file.write(content)
-
-                    # 测试ComfyWorkflowWrapper是否能读取
-                    test_workflow = ComfyWorkflowWrapper(self.temp_workflow_file)
-                    self.workflow = test_workflow
-                    temp_file_created = True
-                    print(f"[ComfyUIService] 使用 {temp_encoding} 编码创建临时文件并成功加载")
-                    break
-
-                except Exception:
-                    # 清理失败的临时文件
-                    if hasattr(self, 'temp_workflow_file') and os.path.exists(self.temp_workflow_file):
-                        os.unlink(self.temp_workflow_file)
-                    continue
-
-            if not temp_file_created:
-                raise Exception("无法创建ComfyWorkflowWrapper能够读取的临时文件")
-
-            self.current_workflow_type = workflow_type
-            print(f"[ComfyUIService] 成功加载工作流: {workflow_type} ({config_file})")
-
-        except Exception as e:
-            print(f"[ComfyUIService] 加载工作流失败: {e}")
-            raise
-
-    def _cleanup_temp_file(self):
-        """
-        清理临时工作流文件
-        """
-        if self.temp_workflow_file and os.path.exists(self.temp_workflow_file):
+        content = None
+        for encoding in ("utf-8", "gbk"):
             try:
-                os.unlink(self.temp_workflow_file)
-                print(f"[ComfyUIService] 清理临时文件: {self.temp_workflow_file}")
-            except Exception as e:
-                print(f"[ComfyUIService] 清理临时文件失败: {e}")
-            finally:
-                self.temp_workflow_file = None
+                with open(workflow_path, "r", encoding=encoding) as file:
+                    content = file.read()
+                break
+            except UnicodeDecodeError:
+                continue
+        if content is None:
+            raise RuntimeError(f"无法读取工作流文件: {workflow_path}")
 
-    def switch_workflow(self, workflow_type):
-        """
-        切换工作流类型
+        parsed = json.loads(content)
+        self._templates[workflow_type] = parsed
+        return parsed
 
-        参数:
-            workflow_type (str): 要切换到的工作流类型
-        """
-        if workflow_type != self.current_workflow_type:
-            print(f"[ComfyUIService] 切换工作流: {self.current_workflow_type} -> {workflow_type}")
+    def _build_workflow(self, workflow_type: Optional[str] = None) -> ComfyWorkflowWrapper:
+        resolved = workflow_type or _ctx_workflow_type.get() or self.current_workflow_type
+        template = self._read_template(resolved)
+        if self.temp_workflow_file is None:
+            self.temp_workflow_file = os.path.join(self.config_dir, self.workflow_configs[resolved])
+        return ComfyWorkflowWrapper(copy.deepcopy(template))
+
+    def load_workflow(self, workflow_type: str) -> None:
+        template = self._read_template(workflow_type)
+        self.workflow = ComfyWorkflowWrapper(copy.deepcopy(template))
+        self.current_workflow_type = workflow_type
+        self.temp_workflow_file = os.path.join(self.config_dir, self.workflow_configs[workflow_type])
+
+    def _cleanup_temp_file(self) -> None:
+        # 不再创建磁盘临时文件；仅重置标记以保持旧停启语义兼容。
+        self.temp_workflow_file = None
+
+    def switch_workflow(self, workflow_type: str) -> None:
+        if workflow_type != self.current_workflow_type or self.temp_workflow_file is None:
             self.load_workflow(workflow_type)
-        else:
-            print(f"[ComfyUIService] 工作流已经是: {workflow_type}")
 
-    def _workflow_file(self):
-        """返回当前工作流的临时副本；暂停服务时 close_connect 会删除它，此时按当前类型重新加载。"""
-        if not self.temp_workflow_file or not os.path.exists(self.temp_workflow_file):
-            print(f"[ComfyUIService] 临时工作流文件已清理，重新加载: {self.current_workflow_type}")
-            self.load_workflow(self.current_workflow_type)
-        return self.temp_workflow_file
-
-    def get_current_workflow_type(self):
-        """
-        获取当前工作流类型
-
-        返回:
-            str: 当前工作流类型
-        """
+    def get_current_workflow_type(self) -> str:
         return self.current_workflow_type
 
-    def start_connect(self):
-        """
-        在线程中启动连接到ComfyUI服务，避免阻塞主线程。
-        增加异常捕获、详细日志和超时机制，便于排查连接问题。
-        """
+    def start_connect(self) -> None:
         ThreadRunner.instance().run_thread_async(self.request.start_connect, "[ComfyUIService] ComfyUI服务连接")
 
-    def close_connect(self):
-        """
-        关闭连接到ComfyUI服务
-        """
-
+    def close_connect(self) -> None:
         print("[ComfyUIService] ComfyUI服务关闭中...")
         self.request.close_connect()
-        # 清理临时工作流文件
         self._cleanup_temp_file()
         print("[ComfyUIService] ComfyUI服务连接已关闭。")
 
     def __del__(self):
-        """
-        析构函数，确保临时文件被清理
-        """
         self._cleanup_temp_file()
+
+    async def _dispatch(
+        self,
+        workflow_type: str,
+        call,
+        *,
+        required_loras: tuple[str, ...] = (),
+        vram_category: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ):
+        if self.pool is None:
+            return await call(self.request)
+        effective_task_id = task_id or _ctx_task_id.get()
+        parent_runner = _ctx_parent_runner.get()
+        return await self.pool.execute(
+            workflow=workflow_type,
+            executor=lambda node: call(node.request),
+            required_loras=required_loras,
+            vram_category=vram_category,
+            task_id=effective_task_id,
+            parent_runner=parent_runner,
+        )
 
     async def generate_qwen_image_21(
         self, finish_callback, prompt_text, images, loras, width=1024, height=1024,
         use_original_size=True, steps=40, reference_resolution=1024, seed=None,
+        workflow_type: Optional[str] = None, task_id: Optional[str] = None,
     ):
-        workflow = ComfyWorkflowWrapper(self._workflow_file())
-        result = await self.request.generate_qwen_image_21(
-            workflow, prompt_text, images, loras,
-            random.randrange(0, 2**63) if seed is None else seed,
-            width, height, use_original_size, steps, reference_resolution,
+        resolved_wf = workflow_type or _ctx_workflow_type.get() or (
+            "qwen_image_21_i2i" if images else self.current_workflow_type
+        )
+        if resolved_wf not in ("qwen_image_21_t2i", "qwen_image_21_i2i"):
+            resolved_wf = "qwen_image_21_i2i" if images else "qwen_image_21_t2i"
+        chosen_seed = random.randrange(0, 2**63) if seed is None else seed
+        required_loras = tuple(name for name, _ in (loras or ()))
+
+        async def _run(req):
+            workflow = self._build_workflow(resolved_wf)
+            return await req.generate_qwen_image_21(
+                workflow, prompt_text, images, loras, chosen_seed,
+                width, height, use_original_size, steps, reference_resolution,
+            )
+
+        result = await self._dispatch(
+            resolved_wf, _run, required_loras=required_loras, vram_category="image", task_id=task_id,
         )
         if not result.is_success:
             raise RuntimeError(result.error or "Qwen-Image-2.1 生成失败")
         finish_callback(result.data)
 
     async def get_upscale_models(self) -> list[str]:
-        """返回远端 ComfyUI 已安装的放大模型。"""
+        """返回 ComfyUI 已安装的放大模型（优先主节点）。"""
+        if self.pool is not None:
+            for node in (self.pool.primary, *(n for n in self.pool.nodes if n is not self.pool.primary)):
+                try:
+                    return await node.request.get_upscale_models()
+                except Exception:
+                    continue
         return await self.request.get_upscale_models()
 
     async def get_object_info(self, node_name: str) -> dict:
-        """返回远端 ComfyUI 节点定义。"""
+        """返回 ComfyUI 节点定义（优先主节点）。"""
+        if self.pool is not None:
+            for node in (self.pool.primary, *(n for n in self.pool.nodes if n is not self.pool.primary)):
+                try:
+                    return await node.request.get_object_info(node_name)
+                except Exception:
+                    continue
         return await self.request.get_object_info(node_name)
 
-    async def interrupt(self, task=None) -> None:
-        """中断指定生成协程对应的 ComfyUI 执行。"""
+    async def interrupt(self, task=None, *, task_id: Optional[str] = None) -> None:
+        """中断指定生成协程或任务 ID 对应的 ComfyUI 执行。"""
+        if self.pool is not None:
+            await self.pool.interrupt(task, task_id=task_id)
+            return
         await self.request.interrupt(task)
 
     async def upscale_image(self, image_base64: str, model_name: str, scale: int, native_scale: int) -> str:
         """使用独立工作流放大图片，不切换当前生成工作流。"""
-        workflow_file = self.workflow_configs.get("image_upscale")
-        if not workflow_file:
+        if "image_upscale" not in self.workflow_configs:
             raise RuntimeError("未配置图片放大工作流")
-        workflow_path = os.path.join(self.config_dir, workflow_file)
-        workflow = ComfyWorkflowWrapper(workflow_path)
-        result = await self.request.upscale_image(workflow, image_base64, model_name, scale, native_scale)
+
+        async def _run(req):
+            workflow = self._build_workflow("image_upscale")
+            return await req.upscale_image(workflow, image_base64, model_name, scale, native_scale)
+
+        result = await self._dispatch("image_upscale", _run, vram_category="upscale")
         if not result.is_success or not result.data:
             raise RuntimeError(result.error or "AI 放大未返回图片")
         return result.data
@@ -221,21 +218,17 @@ class ComfyUIService:
         dtype: str,
         chopping_size: int,
     ) -> str:
-        """使用 InvSR 独立扩散工作流放大图片。"""
-        workflow_file = self.workflow_configs.get("image_upscale_invsr")
-        if not workflow_file:
+        """使用 InvSR 独立扩散工作流放大图片（固定调度到支持 InvSR 的节点）。"""
+        if "image_upscale_invsr" not in self.workflow_configs:
             raise RuntimeError("未配置 InvSR 放大工作流")
-        workflow_path = os.path.join(self.config_dir, workflow_file)
-        workflow = ComfyWorkflowWrapper(workflow_path)
-        result = await self.request.upscale_image_invsr(
-            workflow,
-            image_base64,
-            scale,
-            sd_model,
-            invsr_model,
-            dtype,
-            chopping_size,
-        )
+
+        async def _run(req):
+            workflow = self._build_workflow("image_upscale_invsr")
+            return await req.upscale_image_invsr(
+                workflow, image_base64, scale, sd_model, invsr_model, dtype, chopping_size,
+            )
+
+        result = await self._dispatch("image_upscale_invsr", _run, vram_category="upscale")
         if not result.is_success or not result.data:
             raise RuntimeError(result.error or "InvSR 未返回图片")
         return result.data
@@ -250,23 +243,27 @@ class ComfyUIService:
         duration: float = 5,
         aspect_ratio: str = "auto",
         audio: bool = False,
+        workflow_type: Optional[str] = None,
+        task_id: Optional[str] = None,
     ):
         """使用 H3-Base-FL2VA 生成视频；audio 为 True 时保留原生双声道音轨。"""
-        if seed is None:
-            seed = random.randrange(0, 2**63)
+        chosen_seed = random.randrange(0, 2**63) if seed is None else seed
+        resolved_wf = workflow_type or _ctx_workflow_type.get() or "minimax_h3"
 
-        # 可选关键帧和音轨会删除工作流节点，每次请求必须使用新副本。
-        fresh_workflow = ComfyWorkflowWrapper(self._workflow_file())
-        result = await self.request.generate_minimax_h3(
-            fresh_workflow,
-            prompt_text,
-            seed,
-            start_image_base64=start_image_base64,
-            end_image_base64=end_image_base64,
-            duration=duration,
-            aspect_ratio=aspect_ratio,
-            audio=audio,
-        )
+        async def _run(req):
+            fresh_workflow = self._build_workflow(resolved_wf)
+            return await req.generate_minimax_h3(
+                fresh_workflow,
+                prompt_text,
+                chosen_seed,
+                start_image_base64=start_image_base64,
+                end_image_base64=end_image_base64,
+                duration=duration,
+                aspect_ratio=aspect_ratio,
+                audio=audio,
+            )
+
+        result = await self._dispatch(resolved_wf, _run, vram_category="video", task_id=task_id)
         if not result.is_success or not result.data:
             raise RuntimeError(result.error or "MiniMax H3 未返回有效视频")
         print(f"[ComfyUIService] MiniMax H3 {'音视频' if audio else '无声视频'}生成成功")
@@ -274,21 +271,34 @@ class ComfyUIService:
 
     async def generate_minimax_h3_ref(
         self, finish_callback, prompt_text, images, duration=5, aspect_ratio="auto", seed=None, audio=False,
-        canvas_image_index=0, video_path=None,
+        canvas_image_index=0, video_path=None, workflow_type: Optional[str] = None, task_id: Optional[str] = None,
     ):
-        workflow = ComfyWorkflowWrapper(self._workflow_file())
-        result = await self.request.generate_minimax_h3_ref(
-            workflow, prompt_text, random.randrange(0, 2**63) if seed is None else seed,
-            images, duration=duration, aspect_ratio=aspect_ratio, audio=audio,
-            canvas_image_index=canvas_image_index, video_path=video_path,
-        )
+        chosen_seed = random.randrange(0, 2**63) if seed is None else seed
+        resolved_wf = workflow_type or _ctx_workflow_type.get() or "minimax_h3_ref"
+
+        async def _run(req):
+            workflow = self._build_workflow(resolved_wf)
+            return await req.generate_minimax_h3_ref(
+                workflow, prompt_text, chosen_seed,
+                images, duration=duration, aspect_ratio=aspect_ratio, audio=audio,
+                canvas_image_index=canvas_image_index, video_path=video_path,
+            )
+
+        result = await self._dispatch(resolved_wf, _run, vram_category="video", task_id=task_id)
         if not result.is_success or not result.data:
             raise RuntimeError(result.error or "MiniMax H3 动作参考未返回有效视频")
         finish_callback(result.data)
 
     async def get_state(self) -> ComfyUIRequestState:
-        """
-        获取当前ComfyUI服务的状态
-        """
-
+        """获取当前 ComfyUI 服务状态；多节点时任一节点在线即视为可用。"""
+        if self.pool is not None:
+            await self.pool.refresh_all()
+            available = self.pool.any_available()
+            primary_addr = getattr(self.pool.primary.request, "api_address", "")
+            return ComfyUIRequestState(
+                type_="pool",
+                api_address=primary_addr,
+                available=available,
+                status="ready" if available else "offline",
+            )
         return await self.request.get_state()

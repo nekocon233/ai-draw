@@ -16,6 +16,7 @@ import { useJobs } from './features/live2d/create/jobStore';
 import { openLinkedStudio, useStudio } from './features/live2d/store';
 import StyleNotices from './features/style/StyleNotices';
 import { openLinkedStyle, useStyle } from './features/style/store';
+import { useNodeStore } from './features/nodes/nodeStore';
 import './App.css';
 
 const ResultGrid = lazy(() => import('./components/ResultGrid'));
@@ -59,6 +60,7 @@ function AppContent() {
     useAppStore.getState().reset();
     useJobs.getState().reset();
     useStyle.getState().reset();
+    useNodeStore.getState().reset();
   }, apiService.refreshLogin), []);
 
   // 链接里带 ?live2d= 时直接打开 Studio，带 ?style= 时打开风格迁移（两个同时只开一个）

@@ -47,6 +47,7 @@ class UpdateSessionGroupRequest(BaseModel):
 class SessionGroupResponse(BaseModel):
     id: int
     name: str
+    system_key: Optional[str] = None
     is_pinned: bool
     is_collapsed: bool
     created_at: int
@@ -233,7 +234,7 @@ def _owned_group(db: Session, group_id: int, user_id: int, *, lock: bool = False
 
 def _serialize_group(group: ChatSessionGroup) -> SessionGroupResponse:
     return SessionGroupResponse(
-        id=group.id, name=group.name, is_pinned=group.is_pinned,
+        id=group.id, name=group.name, system_key=group.system_key, is_pinned=group.is_pinned,
         is_collapsed=group.is_collapsed, created_at=int(group.created_at.timestamp() * 1000),
     )
 
@@ -264,7 +265,10 @@ def update_session_group(
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
     group = _owned_group(db, group_id, current_user.id, lock=True)
-    for key, value in request.model_dump(exclude_unset=True, exclude_none=True).items():
+    updates = request.model_dump(exclude_unset=True, exclude_none=True)
+    if group.system_key is not None and "name" in updates and updates["name"] != group.name:
+        raise HTTPException(status_code=400, detail="系统分组不支持重命名")
+    for key, value in updates.items():
         setattr(group, key, value)
     db.commit()
     db.refresh(group)
@@ -276,6 +280,8 @@ def delete_session_group(
     group_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
 ):
     group = _owned_group(db, group_id, current_user.id, lock=True)
+    if group.system_key is not None:
+        raise HTTPException(status_code=400, detail="系统分组不支持删除")
     # 保留活动时间、置顶、输入配置及所有消息/素材；不经过会话的级联删除路径。
     db.query(ChatSession).filter(ChatSession.group_id == group.id).update(
         {ChatSession.group_id: None, ChatSession.updated_at: ChatSession.updated_at}, synchronize_session="fetch"
@@ -931,8 +937,7 @@ def delete_message_media(
     ).with_for_update().first()
     if not message:
         raise HTTPException(status_code=404, detail="消息不存在")
-    active = coordinator.tasks.active
-    if active and active.context.user_id == current_user.id and active.context.message_id == message_id:
+    if coordinator.tasks.has_active_message(current_user.id, message_id):
         raise HTTPException(status_code=409, detail="本轮正在生成或保存，请完成后再删除图片")
 
     selected = set(request.images)

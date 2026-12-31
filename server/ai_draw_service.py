@@ -9,7 +9,7 @@ from typing import Optional
 
 from PIL import Image
 from comfyui.comfyui_service import ComfyUIService
-from comfyui.requests.local_comfyui_request import LocalComfyUIRequest
+from comfyui.node_pool import ComfyUINodePool
 from utils.ai_prompt import AIPrompt
 from utils.config_loader import get_config
 from utils.media_processor import merge_upscaled_alpha
@@ -19,36 +19,69 @@ from server.generation.events import EventPublisher
 from server.generation.persistence import SQLAlchemyGenerationRepository
 from server.generation.providers import build_provider_registry
 from server.generation.storage import ArtifactStorage
-from server.generation.tasks import TaskBusyError
+from server.generation.tasks import TaskBusyError, TaskManager
 from server.generation.workflows import WorkflowCatalog
 
 
 class AIDrawService:
     def __init__(self):
         config = get_config()
-        self.comfyui = ComfyUIService(request=LocalComfyUIRequest())
-        self.ai_prompt = AIPrompt()
+        self.events = EventPublisher()
         self.is_service_available = False
         self._prompt_tasks: dict[int, int] = {}
-        self.events = EventPublisher()
+
+        def _on_nodes_change(nodes: list[dict], any_online: bool) -> None:
+            self.is_service_available = any_online
+            self.events.public("is_service_available", any_online)
+            self.events.public("service_nodes", nodes)
+
+        self.comfyui_pool = ComfyUINodePool.from_config(
+            config.comfyui.local,
+            upload_dir=config.paths.upload_dir,
+            on_change=_on_nodes_change,
+        )
+        self.comfyui = ComfyUIService(self.comfyui_pool.primary.request, pool=self.comfyui_pool)
+        self.ai_prompt = AIPrompt()
         storage = ArtifactStorage(config.paths.upload_dir)
         providers = build_provider_registry(self.comfyui)
         self.catalog = WorkflowCatalog(
             config.workflow_defaults.workflow_metadata, providers,
         )
+
+        def _pool_classifier(workflow: str) -> str:
+            try:
+                provider = self.catalog.metadata(workflow).get("provider", "")
+            except ValueError:
+                return "comfyui"
+            if str(provider).startswith("comfyui_"):
+                return "comfyui"
+            return f"cloud:{provider or workflow}"
+
+        def _capacity_provider(pool_key: str, workflow: str) -> int:
+            if pool_key == "comfyui":
+                return self.comfyui_pool.schedulable_capacity(workflow)
+            return 4
+
+        tasks = TaskManager(
+            pool_classifier=_pool_classifier,
+            capacity_provider=_capacity_provider,
+        )
         self.generation = GenerationCoordinator(
             GenerationEngine(self.catalog, storage),
             SQLAlchemyGenerationRepository(), self.events,
+            tasks=tasks,
         )
         self._current_workflow = config.workflow_defaults.current_workflow_type
 
     async def start_service(self):
-        """启动 ComfyUI 服务（如果配置了路径和 Python 解释器）"""
+        """启动 ComfyUI 服务（如果配置了路径和 Python 解释器）并开启节点池监控。"""
         try:
             config = get_config()
             comfyui_path = config.comfyui.local.path
             python_exec = config.comfyui.local.python_executable
-            
+
+            self.comfyui_pool.start_monitor()
+
             # 如果未配置 ComfyUI 路径或 Python 解释器，跳过自动启动
             if not comfyui_path or not python_exec:
                 print("[AIDrawService] ComfyUI 路径或 Python 解释器未配置，跳过自动启动")
@@ -60,7 +93,7 @@ class AIDrawService:
                     self.is_service_available = True
                     self.events.public('is_service_available', True)
                 return
-            
+
             # 配置完整时启动服务
             self.comfyui.start_connect()
             self.is_service_available = True
@@ -69,7 +102,10 @@ class AIDrawService:
             print(f"[AIDrawService] 启动服务失败: {e}")
             self.is_service_available = False
             self.events.public('is_service_available', False)
-    
+
+    async def shutdown_monitor(self) -> None:
+        await self.comfyui_pool.stop_monitor()
+
     def stop_service(self):
         """停止 ComfyUI 服务"""
         try:
@@ -78,20 +114,40 @@ class AIDrawService:
             self.events.public('is_service_available', False)
         except Exception as e:
             print(f"[AIDrawService] 停止服务失败: {e}")
-    
+
     async def check_service_status(self) -> bool:
-        """检查 ComfyUI 服务状态"""
+        """检查 ComfyUI 节点池状态"""
         try:
             state = await self.comfyui.get_state()
             self.is_service_available = state.available
             self.events.public('is_service_available', state.available)
+            self.events.public('service_nodes', self.comfyui_pool.list_nodes())
             return state.available
         except Exception as e:
             print(f"[AIDrawService] 检查服务状态失败: {e}")
             self.is_service_available = False
             self.events.public('is_service_available', False)
             return False
-    
+
+    async def get_comfyui_nodes(self, *, refresh: bool = False) -> dict:
+        if refresh:
+            await self.comfyui_pool.refresh_all()
+        nodes = self.comfyui_pool.list_nodes()
+        return {
+            "nodes": nodes,
+            "multi_node": self.comfyui_pool.is_multi_node,
+            "capacity": self.comfyui_pool.schedulable_capacity(),
+        }
+
+    async def toggle_comfyui_node(self, node_id: str, enabled: bool, *, free_vram: bool = False) -> dict:
+        return await self.comfyui_pool.toggle_node(node_id, enabled, free_vram=free_vram)
+
+    async def free_comfyui_node_vram(self, node_id: str) -> dict:
+        freed = await self.comfyui_pool.free_node_vram(node_id)
+        nodes = self.comfyui_pool.list_nodes()
+        self.events.public("service_nodes", nodes)
+        return {"freed": freed, "nodes": nodes}
+
     async def generate_prompt(
         self,
         description: str,
@@ -115,10 +171,10 @@ class AIDrawService:
                     workflow_template = config.workflow_defaults.get_workflow_prompt_template(workflow_id)
 
             prompt = await asyncio.to_thread(self.ai_prompt.generate, description, workflow_template, preset_prompt)
-            
+
             self.events.user(user_id, 'prompt_generation_progress', 'Prompt 生成完成')
             return prompt
-            
+
         except Exception as e:
             error_msg = f"Prompt 生成失败: {str(e)}"
             self.events.user(user_id, 'prompt_generation_progress', error_msg)
@@ -208,13 +264,14 @@ class AIDrawService:
             return merge_upscaled_alpha(image, result, target_size)
 
         return await asyncio.to_thread(decode_result)
-    
 
     def initial_state(self, user_id: int) -> dict:
+        pool = getattr(self, "comfyui_pool", None)
         return {
             **self.generation.snapshot(user_id),
             "is_generating_prompt": self._prompt_tasks.get(user_id, 0) > 0,
             "is_service_available": self.is_service_available,
+            "service_nodes": pool.list_nodes() if pool is not None else [],
         }
 
     def switch_workflow(self, workflow_type: str) -> None:

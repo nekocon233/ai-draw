@@ -72,13 +72,18 @@ class ReferenceImage(Base):
     # 关系
     user = relationship("User", back_populates="reference_images")
 
+AGENT_GROUP_KEY = "agent"
+AGENT_GROUP_NAME = "Agent"
+
+
 class ChatSessionGroup(Base):
-    """用户自己的单层项目分组；删除分组只解除会话归属。"""
+    """用户自己的单层项目分组；系统内置分组通过 system_key 标识，删除分组只解除会话归属。"""
     __tablename__ = "chat_session_groups"
 
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(100), nullable=False)
+    system_key = Column(String(32), nullable=True)
     is_pinned = Column(Boolean, nullable=False, default=False, server_default=false())
     is_collapsed = Column(Boolean, nullable=False, default=False, server_default=false())
     created_at = Column(DateTime, nullable=False, default=datetime.now)

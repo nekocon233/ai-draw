@@ -12,12 +12,22 @@ import {
   FolderOutlined,
   RightOutlined,
   EditOutlined,
+  LoadingOutlined,
 } from '@ant-design/icons';
 import { useAppStore } from '../stores/appStore';
 import { useShallow } from 'zustand/react/shallow';
 import type { ChatSession, ChatSessionGroup } from '../types/models';
-import { buildSessionSections, type SessionSection } from '../utils/sessionGroups';
+import {
+  AGENT_SYSTEM_GROUP_KEY,
+  buildSessionSections,
+  displaySessionTitle,
+  isSystemGroup,
+  summarizeSectionBadges,
+  type SessionSection,
+} from '../utils/sessionGroups';
 import { AccountMenu } from './StatusBar';
+import GpuNodesControl from './GpuNodesControl';
+import { useGateStore } from '../features/agent/gateStore';
 import { StudioIcon } from '../features/live2d/icons';
 import { useStudio } from '../features/live2d/store';
 import { StyleIcon } from '../features/style/icons';
@@ -42,6 +52,7 @@ export default function ChatSessionSidebar() {
   const {
     sessions,
     currentSessionId,
+    activeTasksBySession,
     createSession,
     deleteSession,
     switchSession,
@@ -63,6 +74,7 @@ export default function ChatSessionSidebar() {
   } = useAppStore(useShallow(state => ({
     sessions: state.sessions,
     currentSessionId: state.currentSessionId,
+    activeTasksBySession: state.activeTasksBySession,
     createSession: state.createSession,
     deleteSession: state.deleteSession,
     switchSession: state.switchSession,
@@ -84,6 +96,7 @@ export default function ChatSessionSidebar() {
   })));
   
   const [isMobileOpen, setIsMobileOpen] = useState(false);
+  const openGates = useGateStore(state => state.gates);
   const { modal } = App.useApp();
   const [nameDialog, setNameDialog] = useState<ChatSessionGroup | 'new' | null>(null);
   const [groupName, setGroupName] = useState('');
@@ -219,66 +232,88 @@ export default function ChatSessionSidebar() {
     },
   });
 
-  const renderSession = (session: ChatSession) => (
-    <Dropdown
-      key={session.id}
-      trigger={['contextMenu']}
-      disabled={busy}
-      getPopupContainer={popupContainer}
-      classNames={{ root: 'session-navigation-dropdown' }}
-      menu={getSessionMenu(session)}
-    >
-      <List.Item
-        className={`session-item ${session.id === currentSessionId ? 'active' : ''} ${session.id === draggingSessionId ? 'is-dragging' : ''}`}
+  const renderSession = (session: ChatSession, sectionSystemKey?: string | null) => {
+    const visibleTitle = displaySessionTitle(session.title, sectionSystemKey);
+    return (
+      <Dropdown
+        key={session.id}
+        trigger={['contextMenu']}
+        disabled={busy}
+        getPopupContainer={popupContainer}
+        classNames={{ root: 'session-navigation-dropdown' }}
+        menu={getSessionMenu(session)}
       >
-        <button
-          type="button"
-          className="session-select"
-          draggable={!busy && !isMobileViewport}
-          onDragStart={event => {
-            draggedSession.current = session.id;
-            setDraggingSessionId(session.id);
-            event.dataTransfer.setData('application/x-aidraw-session', session.id);
-            event.dataTransfer.effectAllowed = 'move';
-          }}
-          onDragEnd={endDrag}
-          onClick={() => handleSwitchSession(session.id)}
-          aria-current={session.id === currentSessionId ? 'page' : undefined}
+        <List.Item
+          className={`session-item ${session.id === currentSessionId ? 'active' : ''} ${session.id === draggingSessionId ? 'is-dragging' : ''}`}
         >
-          {session.is_pinned
-            ? <PushpinFilled className="session-icon session-pin-indicator" aria-label="已置顶" />
-            : <MessageOutlined className="session-icon" />}
-          <span className="session-copy">
-            <span className="session-title">{session.title}</span>
-            <span className="session-meta">
-              <span>{formatDate(session.updated_at)}</span>
-              <span>{session.message_count} 条</span>
-            </span>
-          </span>
-        </button>
-
-        <div className="session-actions">
-          <Dropdown
-            trigger={['click']}
-            getPopupContainer={popupContainer}
-            classNames={{ root: 'session-navigation-dropdown' }}
-            menu={getSessionMenu(session)}
+          <button
+            type="button"
+            className="session-select"
+            draggable={!busy && !isMobileViewport}
+            onDragStart={event => {
+              draggedSession.current = session.id;
+              setDraggingSessionId(session.id);
+              event.dataTransfer.setData('application/x-aidraw-session', session.id);
+              event.dataTransfer.effectAllowed = 'move';
+            }}
+            onDragEnd={endDrag}
+            onClick={() => handleSwitchSession(session.id)}
+            aria-current={session.id === currentSessionId ? 'page' : undefined}
           >
-            <Button type="text" size="small" disabled={busy} icon={<EllipsisOutlined />} aria-label={`更多操作 ${session.title}`} />
-          </Dropdown>
-        </div>
-      </List.Item>
-    </Dropdown>
-  );
+            {session.is_pinned
+              ? <PushpinFilled className="session-icon session-pin-indicator" aria-label="已置顶" />
+              : <MessageOutlined className="session-icon" />}
+            <span className="session-copy">
+              <span className="session-title" title={session.title}>{visibleTitle}</span>
+              <span className="session-meta">
+                <span>{formatDate(session.updated_at)}</span>
+                <span>{session.message_count} 条</span>
+                {activeTasksBySession[session.id] && (
+                  <span className="session-running-badge"><LoadingOutlined /> 生成中</span>
+                )}
+                {openGates[session.id] && <span className="session-gate-badge">待审核</span>}
+              </span>
+            </span>
+          </button>
+
+          <div className="session-actions">
+            <Dropdown
+              trigger={['click']}
+              getPopupContainer={popupContainer}
+              classNames={{ root: 'session-navigation-dropdown' }}
+              menu={getSessionMenu(session)}
+            >
+              <Button type="text" size="small" disabled={busy} icon={<EllipsisOutlined />} aria-label={`更多操作 ${session.title}`} />
+            </Dropdown>
+          </div>
+        </List.Item>
+      </Dropdown>
+    );
+  };
 
   const renderSection = (section: SessionSection) => {
     const key = section.id ?? 'ungrouped';
     const group = sessionGroups.find(item => item.id === section.id);
+    const systemGroup = isSystemGroup(section);
+    const isAgentGroup = section.system_key === AGENT_SYSTEM_GROUP_KEY;
     const containsCurrent = section.sessions.some(session => session.id === currentSessionId);
+    const collapsedBadges = section.is_collapsed
+      ? summarizeSectionBadges(section.sessions, openGates, activeTasksBySession)
+      : { runningCount: 0, openGateCount: 0 };
     const labelId = `session-group-label-${key}`;
     const contentId = `session-group-content-${key}`;
+    const groupMenuItems: MenuProps['items'] = group
+      ? (systemGroup
+        ? [{ key: 'pin', icon: group.is_pinned ? <PushpinFilled /> : <PushpinOutlined />, label: group.is_pinned ? '取消置顶分组' : '置顶分组' }]
+        : [
+            { key: 'pin', icon: group.is_pinned ? <PushpinFilled /> : <PushpinOutlined />, label: group.is_pinned ? '取消置顶分组' : '置顶分组' },
+            { key: 'rename', icon: <EditOutlined />, label: '重命名分组' },
+            { type: 'divider' },
+            { key: 'delete', icon: <DeleteOutlined />, label: '删除分组', danger: true },
+          ])
+      : [];
     return (
-      <section key={key} className="session-group" aria-labelledby={labelId}>
+      <section key={key} className={`session-group ${isAgentGroup ? 'is-agent-group' : ''}`} aria-labelledby={labelId}>
         <div
           className={`session-group-header ${containsCurrent ? 'contains-current' : ''} ${dropTarget === key ? 'is-drop-target' : ''}`}
           onDragOver={event => {
@@ -317,20 +352,25 @@ export default function ChatSessionSidebar() {
             <span className="session-group-name">{section.name}</span>
             {section.is_pinned && <PushpinFilled className="session-group-pin" />}
             <span className="session-group-count">{section.sessions.length}</span>
+            {collapsedBadges.runningCount > 0 && (
+              <span className="session-group-running-badge" aria-label={`组内有 ${collapsedBadges.runningCount} 个对话正在生成`}>
+                <LoadingOutlined />
+              </span>
+            )}
+            {collapsedBadges.openGateCount > 0 && (
+              <span className="session-group-gate-badge">待审核</span>
+            )}
             {containsCurrent && section.is_collapsed && <span className="session-group-current" aria-label="当前对话在此分组" />}
           </button>
-          <Tooltip title={`在${section.name}中新建对话`}>
-            <Button type="text" size="small" disabled={busy} icon={<PlusOutlined />}
-              aria-label={`在${section.name}中新建对话`} onClick={() => void handleCreateSession(section.id)} />
-          </Tooltip>
+          {!systemGroup && (
+            <Tooltip title={`在${section.name}中新建对话`}>
+              <Button type="text" size="small" disabled={busy} icon={<PlusOutlined />}
+                aria-label={`在${section.name}中新建对话`} onClick={() => void handleCreateSession(section.id)} />
+            </Tooltip>
+          )}
           {group && (
             <Dropdown trigger={['click']} getPopupContainer={popupContainer} classNames={{ root: 'session-navigation-dropdown' }} menu={{
-              items: [
-                { key: 'pin', icon: group.is_pinned ? <PushpinFilled /> : <PushpinOutlined />, label: group.is_pinned ? '取消置顶分组' : '置顶分组' },
-                { key: 'rename', icon: <EditOutlined />, label: '重命名分组' },
-                { type: 'divider' },
-                { key: 'delete', icon: <DeleteOutlined />, label: '删除分组', danger: true },
-              ],
+              items: groupMenuItems,
               onClick: ({ key: action }) => {
                 if (action === 'pin') void updateSessionGroup(group.id, { is_pinned: !group.is_pinned });
                 else if (action === 'rename') openNameDialog(group);
@@ -347,8 +387,10 @@ export default function ChatSessionSidebar() {
           )}
         </div>
         <div id={contentId} hidden={section.is_collapsed}>
-          {section.sessions.length > 0 ? <List dataSource={section.sessions} renderItem={renderSession} /> : (
-            <div className="session-group-empty">{section.id === null ? '还没有未分组的对话' : '暂无对话，可新建或拖入对话'}</div>
+          {section.sessions.length > 0 ? <List dataSource={section.sessions} renderItem={item => renderSession(item, section.system_key)} /> : (
+            <div className="session-group-empty">
+              {section.id === null ? '还没有未分组的对话' : (isAgentGroup ? '暂无 Agent 对话' : '暂无对话，可新建或拖入对话')}
+            </div>
           )}
         </div>
       </section>
@@ -461,6 +503,7 @@ export default function ChatSessionSidebar() {
         </nav>
 
         <footer className="sidebar-footer">
+          <GpuNodesControl collapsed={sidebarCollapsed && !isMobileOpen} />
           <AccountMenu collapsed={sidebarCollapsed && !isMobileOpen} />
         </footer>
       </aside>

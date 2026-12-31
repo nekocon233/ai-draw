@@ -54,6 +54,7 @@ async def lifespan(app: FastAPI):
         unsubscribe_events()
         print("[FastAPI] 正在关闭服务...")
         try:
+            await service.shutdown_monitor()
             service.stop_service()
             print("[FastAPI] 服务已关闭")
         except Exception as e:

@@ -1,8 +1,9 @@
 """
 服务状态管理 API
 """
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from server.ai_draw_service import AIDrawService, get_ai_draw_service
 from server.auth import can_use_agy_image, get_current_user, get_current_user_optional
@@ -35,6 +36,56 @@ async def get_service_status(service: AIDrawService = Depends(get_ai_draw_servic
         available=service.is_service_available,
         message="服务正常" if service.is_service_available else "服务不可用"
     )
+
+
+class ToggleNodeRequest(BaseModel):
+    enabled: bool
+    free_vram: bool = False
+
+
+@router.get("/nodes")
+async def get_comfyui_nodes(
+    refresh: bool = Query(default=False),
+    service: AIDrawService = Depends(get_ai_draw_service),
+    _: User = Depends(get_current_user),
+) -> dict:
+    """获取所有 ComfyUI GPU 节点的实时状态、显存与避让原因。"""
+    return await service.get_comfyui_nodes(refresh=refresh)
+
+
+@router.post("/nodes/{node_id}/toggle")
+async def toggle_comfyui_node(
+    node_id: str,
+    body: ToggleNodeRequest,
+    service: AIDrawService = Depends(get_ai_draw_service),
+    _: User = Depends(get_current_user),
+) -> dict:
+    """启用或暂停指定远端 GPU 节点（如 RTX 4090）。"""
+    try:
+        result = await service.toggle_comfyui_node(node_id, body.enabled, free_vram=body.free_vram)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"success": True, **result}
+
+
+@router.post("/nodes/{node_id}/free")
+async def free_comfyui_node_vram(
+    node_id: str,
+    service: AIDrawService = Depends(get_ai_draw_service),
+    _: User = Depends(get_current_user),
+) -> dict:
+    """手动释放指定节点上 ComfyUI 缓存的显存。"""
+    try:
+        result = await service.free_comfyui_node_vram(node_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"success": True, **result}
 
 
 @router.post("/start", dependencies=[Depends(get_current_user)])

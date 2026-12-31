@@ -4,7 +4,7 @@ import unittest
 from agent_bridge_support import AgentApp, add_users, memory_database, temporary_storage
 from server.api.session import router as session_router
 from server.generation.contracts import TaskContext
-from server.models import ChatMessage, ChatSession, GeneratedImage
+from server.models import ChatMessage, ChatSession, ChatSessionGroup, GeneratedImage
 
 
 class AgentRoundTests(unittest.TestCase):
@@ -32,7 +32,17 @@ class AgentRoundTests(unittest.TestCase):
         with self.sessions() as db:
             session = db.query(ChatSession).filter_by(session_id=session_id).one()
             self.assertEqual((session.user_id, session.title, session.config_prompt), (1, 'Agent · 测试', ''))
-        self.assertEqual(self.app.fields('agent_session'), [{'reason': 'session_created', 'session_id': session_id}])
+            agent_group = db.query(ChatSessionGroup).filter_by(user_id=1, system_key='agent').one()
+            self.assertEqual(session.group_id, agent_group.id)
+            self.assertTrue(agent_group.is_collapsed)
+        # A second Agent session reuses the same folder without forcing it open.
+        second_id = self.new_session('Agent · 第二条')
+        with self.sessions() as db:
+            groups = db.query(ChatSessionGroup).filter_by(user_id=1, system_key='agent').all()
+            self.assertEqual(len(groups), 1)
+            self.assertTrue(groups[0].is_collapsed)
+            self.assertEqual(db.query(ChatSession).filter_by(session_id=second_id).one().group_id, groups[0].id)
+        self.assertEqual(self.app.fields('agent_session')[0], {'reason': 'session_created', 'session_id': session_id})
         self.assertEqual(self.client.post('/api/agent/sessions', json={'title': ''}).status_code, 422)
 
     def test_posted_round_renders_like_a_result_and_announces_itself(self):

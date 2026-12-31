@@ -101,11 +101,55 @@ export interface LastTaskInfo {
   workflow?: string | null;
   status: 'running' | 'completed' | 'error';
   phase?: 'reserved' | 'running' | 'persisting' | 'completed' | 'error' | 'cancelled';
+  progress?: string | null;
   images: string[];
   /** Parallel to images once the task completes. */
   seeds?: (number | null)[];
   error: string | null;
   finished_at: number | null;
+}
+
+export interface GpuNodeLease {
+  lease_id: string;
+  owner: string;
+  purpose: string;
+  remaining_seconds: number;
+}
+
+export interface GpuNodeStatus {
+  id: string;
+  label: string;
+  is_local: boolean;
+  host: string;
+  port: number;
+  priority: number;
+  enabled: boolean;
+  online: boolean;
+  broker_online?: boolean | null;
+  schedulable: boolean;
+  schedulable_video?: boolean;
+  busy: boolean;
+  active_workflow?: string | null;
+  reason: string;
+  video_reason?: string;
+  gpu_name?: string;
+  vram_total_mb: number;
+  vram_used_mb: number;
+  vram_free_mb: number;
+  comfyui_torch_mb: number;
+  external_used_mb: number;
+  usable_vram_mb: number;
+  gpu_util_pct?: number | null;
+  temperature_c?: number | null;
+  game_detected?: boolean;
+  game_processes?: string[];
+  leases?: GpuNodeLease[];
+}
+
+export interface ServiceNodesResponse {
+  nodes: GpuNodeStatus[];
+  multi_node: boolean;
+  capacity: number;
 }
 
 export interface GenerateMediaResponse {
@@ -225,8 +269,10 @@ export interface WSMessage {
     is_generating?: boolean;
     is_generating_prompt?: boolean;
     is_service_available?: boolean;
+    service_nodes?: GpuNodeStatus[];
     preview_items?: unknown[];
     last_task?: LastTaskInfo | null;
+    active_tasks?: LastTaskInfo[];
     [key: string]: unknown;
   };
 }

@@ -88,13 +88,17 @@ class GenerationCoordinator:
 
             prepare = getattr(self.engine, 'prepare', None)
             if prepare is not None:
-                parameters = await prepare(parameters, lambda text: self.events.task(task.context, "generation_progress", text))
+                def on_progress(text: str) -> None:
+                    task.progress = text
+                    self.events.task(task.context, "generation_progress", text)
+
+                parameters = await prepare(parameters, on_progress)
                 self.tasks.check_cancelled(task)
+                task.progress = "正在生成..."
                 self.events.task(task.context, "generation_progress", "正在生成...")
 
             def on_artifact(url: str, index: int, total: int, seed: Optional[int] = None):
-                task.artifacts.append(url)
-                task.seeds.append(seed)
+                task.record_artifact(index, url, seed)
                 self.events.task(task.context, "media_generated", {"image": url, "index": task.context.result_offset + index, "total": task.context.result_offset + total, "seed": seed})
                 self.events.task(task.context, "preview_update", {
                     "action": "add",
@@ -153,11 +157,23 @@ class GenerationCoordinator:
         runner = task.runner
         if runner is not None and first_request:
             try:
-                await self.engine.interrupt(task.context.workflow, runner)
+                interrupt_fn = self.engine.interrupt
+                try:
+                    import inspect
+                    sig = inspect.signature(interrupt_fn)
+                    accepts_task_id = "task_id" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_task_id = False
+                if accepts_task_id:
+                    await interrupt_fn(task.context.workflow, runner, task_id=task.context.task_id)
+                else:
+                    await interrupt_fn(task.context.workflow, runner)
             except Exception:
                 logger.exception("Provider cancellation failed")
             finally:
-                if self.tasks.active is task and task.phase == "running" and not runner.done():
+                if task.phase == "running" and not runner.done():
                     runner.cancel()
         # Reserved tasks have no coroutine yet; run() will observe the cancellation.
         if runner is not None:
@@ -165,8 +181,9 @@ class GenerationCoordinator:
         return True
 
     def snapshot(self, user_id: int) -> dict:
-        active = self.tasks.active
-        owns_task = active is not None and active.context.user_id == user_id
+        own_tasks = self.tasks.active_for_user(user_id)
+        active = own_tasks[-1] if own_tasks else None
+        owns_task = active is not None
         return {
             "is_generating": owns_task,
             "preview_items": [
@@ -174,4 +191,5 @@ class GenerationCoordinator:
                 for index, (url, seed) in enumerate(zip(active.artifacts, active.seeds))
             ] if owns_task else [],
             "last_task": self.tasks.last_task(user_id),
+            "active_tasks": self.tasks.active_snapshots(user_id),
         }

@@ -435,6 +435,8 @@ export default function ChatInput() {
     const submittedImages = compactReferenceImages(references);
     const imageSettings = getImageGenerationSettings(workflowMeta, useAppStore.getState(), submittedImages.length > 0);
     let messageId = '';
+    let submittedSessionId: string | null = null;
+    let generationTaskId: string | null = null;
     try {
       const addedMessage = await useAppStore.getState().addChatMessage({
         prompt: submittedPrompt,
@@ -453,8 +455,9 @@ export default function ChatInput() {
       });
       if (!addedMessage) return;
       messageId = addedMessage.messageId;
-      const generationTaskId = crypto.randomUUID();
-      useAppStore.getState().startGeneration(messageId, generationTaskId);
+      submittedSessionId = addedMessage.sessionId;
+      generationTaskId = crypto.randomUUID();
+      useAppStore.getState().startGeneration(messageId, generationTaskId, submittedSessionId);
 
       const state = useAppStore.getState();
 
@@ -487,8 +490,10 @@ export default function ChatInput() {
       });
     } catch (err: unknown) {
       // HTTP 层面失败（任务未能提交到后台）
-      if (messageId) useAppStore.getState().retainGenerationImages(messageId);
-      useAppStore.getState().finishGeneration();
+      if (messageId && useAppStore.getState().currentSessionId === submittedSessionId) {
+        useAppStore.getState().retainGenerationImages(messageId);
+      }
+      useAppStore.getState().finishGeneration(submittedSessionId ?? undefined, generationTaskId);
       const errorMessage = getErrorMessage(err);
       setError(errorMessage);
       message.error('提交失败: ' + errorMessage);

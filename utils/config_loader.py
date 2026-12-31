@@ -8,9 +8,9 @@
 import os
 import json
 import yaml
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class ComfyUILocalConfig(BaseSettings):
@@ -22,7 +22,25 @@ class ComfyUILocalConfig(BaseSettings):
     python_executable: str = Field(validation_alias="COMFYUI_PYTHON")
     timeout: int = Field(validation_alias="COMFYUI_TIMEOUT")
     check_interval: int = Field(validation_alias="COMFYUI_CHECK_INTERVAL")
-    
+    extra_nodes: Annotated[List[dict], NoDecode] = Field(validation_alias="COMFYUI_EXTRA_NODES")
+
+    @field_validator("extra_nodes", mode="before")
+    @classmethod
+    def parse_extra_nodes(cls, value):
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            parsed = json.loads(text)
+            if not isinstance(parsed, list) or any(not isinstance(item, dict) for item in parsed):
+                raise ValueError("COMFYUI_EXTRA_NODES must be a JSON array of node objects")
+            return parsed
+        if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+            return value
+        raise ValueError("COMFYUI_EXTRA_NODES must be a list of node objects")
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

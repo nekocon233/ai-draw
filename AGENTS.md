@@ -29,7 +29,7 @@
 
 ## Runtime Model
 
-- `AIDrawService` is the process-global composition root. `server/generation/TaskManager` owns one generation slot with immutable user/session/message/task identity and explicit lifecycle phases. Generation events and snapshots are isolated by user; execution remains single-task.
+- `AIDrawService` is the process-global composition root. `server/generation/TaskManager` manages generation slots with immutable user/session/message/task identity and explicit lifecycle phases: single-slot when only the local ComfyUI is configured, and dynamic per-pool concurrency when `COMFYUI_EXTRA_NODES` adds LAN GPU workers (same-session/same-message remain mutually exclusive; cloud workflows do not consume GPU slots). `comfyui/node_pool.py` coordinates multi-GPU scheduling, `gpu-broker` VRAM/game/load/lease avoidance, batch splitting across idle cards with deterministic index/seed ordering, and automatic fallback to the local primary node. See `docs/remote_gpu_node.md`. Generation events and snapshots remain isolated by user.
 - `POST /api/media/generate` schedules work through FastAPI `BackgroundTasks` and returns immediately. There is no durable queue, Redis worker, or retry worker for generation.
 - Style transfer is the one exception: its `style_candidates` rows are a durable queue worked by `server/style/runner.py` inside the FastAPI process (started and stopped in the lifespan). It runs up to two GPT Image calls at a time, takes turns between users, never uses the generation slot, and puts `running` rows back to `queued` on startup. See the Style Transfer section.
 - Restarting the backend loses active generation tasks. `/api/media/stop` checks task ownership and accepts an optional `task_id`; stopping during result persistence returns 409.
@@ -77,7 +77,7 @@
 - `BrowserSession`: renewable browser login with a hashed cookie credential, server-side expiry and revocation. Startup `create_all()` adds this table to existing deployments.
 - `UserConfig`: per-user workflow and UI defaults.
 - `ChatSession`: conversation metadata, pin state, and saved generation configuration.
-- `ChatSessionGroup`: user-owned single-level project groups with pin/collapse state. `chat_sessions.group_id` is nullable and uses `ON DELETE SET NULL`; deleting a group preserves conversations and media. Startup DDL adds the group FK/index and `user_configs.ungrouped_collapsed` idempotently. Group organisation does not update conversation activity timestamps.
+- `ChatSessionGroup`: user-owned single-level project groups with pin/collapse state and optional `system_key` (partial unique index per `(user_id, system_key)`). `chat_sessions.group_id` is nullable and uses `ON DELETE SET NULL`; deleting a group preserves conversations and media. Startup DDL adds the group FK/index, `system_key`, `user_configs.ungrouped_collapsed`, and runs a one-time idempotent migration moving ungrouped historical Agent sessions into the user's built-in `Agent` system group (`system_key='agent'`, collapsed by default) without touching sessions already organized into user groups. System groups cannot be renamed or deleted, render below ungrouped unless pinned, strip redundant `Agent · ` title prefixes in display, show collapsed running/pending-gate badges, and are never inherited by the top-level New Chat button. Group organisation does not update conversation activity timestamps.
 - `ChatMessage`: user/assistant messages and generation parameters.
 - `GeneratedImage`: generated image or video records despite the historical model name. Its nullable `seed` (BIGINT, idempotent startup DDL) records the seed each result actually used; edits, older results and seedless workflows store NULL.
 - `ReferenceImage`: uploaded user reference media.
@@ -173,7 +173,9 @@
 
 ## ComfyUI And API Integrations
 
-- `comfyui/comfyui_service.py`: workflow loading, parameter injection, queueing, and output collection.
+- `comfyui/comfyui_service.py`: stateless cached workflow templates (deep-copied per sample) and optional `ComfyUINodePool` dispatch.
+- `comfyui/node_pool.py`: multi-node ComfyUI scheduler (`COMFYUI_EXTRA_NODES`), `gpu-broker` telemetry/avoidance, failover cooldown, persisted node toggles (`uploads/.system/comfyui_nodes.json`), and per-task cancellation routing.
+- `tools/gpu_broker/broker.py`, `scripts/gpu4090.py`, `scripts/sync_comfyui_models_to_4090.py`: host-side GPU coordinator for shared LAN 4090 (`nekocon-4090`, ports 8188/18189), exclusive leases with automatic ComfyUI `/free` VRAM release, and resumable gigabit model sync. See `docs/remote_gpu_node.md`.
 - `comfyui/requests/comfyui_request_interface.py`: request abstraction.
 - `comfyui/requests/local_comfyui_request.py`: active HTTP ComfyUI implementation.
 - Preserve existing UTF-8/GBK compatibility when touching temporary workflow files.

@@ -5,6 +5,8 @@ import client from './client';
 import { getAccessToken } from '../utils/helpers';
 import type {
   ServiceStatus,
+  ServiceNodesResponse,
+  GpuNodeStatus,
   GeneratePromptRequest,
   GeneratePromptResponse,
   PromptPreset,
@@ -378,6 +380,21 @@ export const apiService = {
   // 服务状态
   getServiceStatus: (): Promise<ServiceStatus> => 
     client.get('/service/status'),
+
+  getServiceNodes: (refresh = false): Promise<ServiceNodesResponse> =>
+    client.get('/service/nodes', { params: refresh ? { refresh: true } : undefined }),
+
+  toggleServiceNode: (
+    nodeId: string,
+    enabled: boolean,
+    freeVram = false,
+  ): Promise<{ success: boolean; node: GpuNodeStatus; nodes: GpuNodeStatus[]; freed: boolean }> =>
+    client.post(`/service/nodes/${encodeURIComponent(nodeId)}/toggle`, { enabled, free_vram: freeVram }),
+
+  freeServiceNodeVram: (
+    nodeId: string,
+  ): Promise<{ success: boolean; freed: boolean; nodes: GpuNodeStatus[] }> =>
+    client.post(`/service/nodes/${encodeURIComponent(nodeId)}/free`),
   
   startService: (): Promise<{ message: string }> => 
     client.post('/service/start'),

@@ -34,7 +34,7 @@ aidraw auth revoke                # 吊销
 | `GET /api/agent/me` | 当前账号 |
 | `GET /api/agent/slot` | 生成槽是否空闲；别的用户的任务只显示“忙” |
 | `GET /api/agent/tasks/{task_id}` | 单个任务的快照（运行中或 24 小时内结束的），只对所有者可见 |
-| `POST /api/agent/sessions` | 建会话，默认值与网页相同，但输入框不预填 agent 的提示词 |
+| `POST /api/agent/sessions` | 建会话，默认值与网页相同，自动归入内置折叠的 `Agent` 系统分组（`system_key="agent"`），输入框不预填 agent 的提示词 |
 | `POST /api/agent/uploads` | 上传图片或视频，返回自己名下的 `/uploads/agent/...` 地址 |
 | `POST /api/agent/rounds` | 把自己名下的媒体作为一轮发进会话（用户消息没有生成方式，不能重新生成） |
 | `POST /api/agent/gates` | 开关卡：`question`、`min_picks`、`max_picks`（0 表示只需确认）、`job`、`step`、`replace_open` |
@@ -49,7 +49,7 @@ aidraw auth revoke                # 吊销
 
 ## 事件与网页行为
 
-- `agent_session`（`session_created` / `round_posted`）：刷新会话列表；发到当前会话时，重新拉取最新 50 条消息，已加载的更早记录保留。
+- `agent_session`（`session_created` / `round_posted`）：刷新会话与分组列表；发到当前会话时，重新拉取最新 50 条消息，已加载的更早记录保留。所有 Agent 新会话自动落入内置系统分组「Agent」（未置顶时固定排在「未分组」之下且默认折叠，组内展示时自动省略重复的 `Agent · ` 前缀；系统分组不可重命名或删除，但支持展开/折叠/置顶以及把单条会话自由拖进用户自定义分组；点顶部「新对话」不会把用户手建会话继承进 Agent 分组；折叠状态下组内若有「待审核」或「生成中」会话，分组标题旁显示低调标记）。
 - `agent_gate`：更新审核条。关卡在别的会话时弹通知，带「前往」按钮。
 - 同账号在别处发起的生成（agent 或另一个标签页）：页面空闲时实时接管，显示进度和结果，也可以停止；结束后同步当前会话。
 - `https://aidraw.nekocon.cn/?session=<id>`：登录后直接打开该会话。

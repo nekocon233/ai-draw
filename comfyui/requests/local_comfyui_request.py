@@ -31,16 +31,28 @@ from utils.reference_video import conform_reference_video, probe_reference_video
 
 class LocalComfyUIRequest(ComfyUIRequestInterface):
 
-    def __init__(self):
-        # 从配置加载 ComfyUI 设置
-        config = get_comfyui_config().local
-        
-        self.server_address = config.host
-        self.server_port = config.port
+    def __init__(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        timeout: int | None = None,
+        comfyui_path: str | None = None,
+        python_executable: str | None = None,
+        node_id: str = "local",
+    ):
+        # 显式传入参数时用于多节点池；省略时从 COMFYUI_* 本地配置读取
+        config = get_comfyui_config().local if (host is None or port is None or timeout is None) else None
+
+        self.node_id = node_id
+        self.server_address = host if host is not None else config.host
+        self.server_port = int(port if port is not None else config.port)
         self.api_address = f"http://{self.server_address}:{self.server_port}/"
-        self.comfyui_path = config.path
-        self.python_executable = config.python_executable
-        self.timeout = config.timeout
+        self.comfyui_path = comfyui_path if comfyui_path is not None else (config.path if config else "")
+        self.python_executable = (
+            python_executable if python_executable is not None else (config.python_executable if config else "")
+        )
+        self.timeout = int(timeout if timeout is not None else config.timeout)
         self.api = ComfyApiWrapper(self.api_address)
         self._task_prompt_ids = {}
 
@@ -152,6 +164,35 @@ class LocalComfyUIRequest(ComfyUIRequestInterface):
                 response.raise_for_status()
                 payload = await response.json()
         return payload.get(node_name, {}) if isinstance(payload, dict) else {}
+
+    async def get_system_stats(self) -> dict:
+        """读取 ComfyUI /system_stats，含显存与设备信息。"""
+        timeout = aiohttp.ClientTimeout(total=3)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{self.api_address}system_stats") as response:
+                response.raise_for_status()
+                payload = await response.json()
+        return payload if isinstance(payload, dict) else {}
+
+    async def get_queue(self) -> dict:
+        """读取 ComfyUI /queue 状态。"""
+        timeout = aiohttp.ClientTimeout(total=3)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{self.api_address}queue") as response:
+                response.raise_for_status()
+                payload = await response.json()
+        return payload if isinstance(payload, dict) else {}
+
+    async def free_memory(self, *, unload_models: bool = True, free_memory: bool = True) -> bool:
+        """通知 ComfyUI 卸载模型并释放显存。"""
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                f"{self.api_address}free",
+                json={"unload_models": unload_models, "free_memory": free_memory},
+            ) as response:
+                response.raise_for_status()
+        return True
 
     async def _cancel_prompt(self, prompt_id: str, *, interrupt: bool) -> None:
         """Delete this request from ComfyUI's queue and interrupt it if already running."""
@@ -305,12 +346,13 @@ class LocalComfyUIRequest(ComfyUIRequestInterface):
 
     async def upscale_image(self, workflow, image_b64: str, model_name: str, scale: int, native_scale: int) -> ComfyUIRequestResult:
         """通过独立模型放大工作流处理单张 RGB 图片。"""
-        input_filename = os.path.join(tempfile.gettempdir(), "ai_draw_upscale_input.png")
+        token = uuid.uuid4().hex
+        input_filename = os.path.join(tempfile.gettempdir(), f"ai_draw_upscale_{token}.png")
         try:
             raw_image = await asyncio.to_thread(base64.b64decode, image_b64)
             async with aiofiles.open(input_filename, "wb") as file:
                 await file.write(raw_image)
-            image_metadata = await self._upload_overwrite_image(input_filename, "upscale_input.png")
+            image_metadata = await self._upload_overwrite_image(input_filename, f"upscale_input_{token}.png")
             img_path = (
                 f"{image_metadata['subfolder']}/{image_metadata['name']}"
                 if image_metadata.get('subfolder')
@@ -357,12 +399,13 @@ class LocalComfyUIRequest(ComfyUIRequestInterface):
         chopping_size: int,
     ) -> ComfyUIRequestResult:
         """通过 InvSR 独立扩散工作流处理单张 RGB 图片。"""
-        input_filename = os.path.join(tempfile.gettempdir(), "ai_draw_invsr_input.png")
+        token = uuid.uuid4().hex
+        input_filename = os.path.join(tempfile.gettempdir(), f"ai_draw_invsr_{token}.png")
         try:
             raw_image = await asyncio.to_thread(base64.b64decode, image_b64)
             async with aiofiles.open(input_filename, "wb") as file:
                 await file.write(raw_image)
-            image_metadata = await self._upload_overwrite_image(input_filename, "invsr_input.png")
+            image_metadata = await self._upload_overwrite_image(input_filename, f"invsr_input_{token}.png")
             img_path = (
                 f"{image_metadata['subfolder']}/{image_metadata['name']}"
                 if image_metadata.get('subfolder')

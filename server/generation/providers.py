@@ -11,12 +11,14 @@ from .contracts import GenerationParameters, GenerationProvider, MediaOutput, Pr
 @dataclass(frozen=True)
 class ProviderRegistration:
     provider: GenerationProvider
-    interrupt: Optional[Callable[[asyncio.Task], Awaitable[None]]] = None
+    interrupt: Optional[Callable[..., Awaitable[None]]] = None
     prepare: Optional[Callable[[str], None]] = None
     validate: Optional[Callable[[GenerationParameters], None]] = None
     enrich: Optional[Callable[[ProviderInput, Callable[[str], None]], Awaitable[GenerationParameters]]] = None
     # workflow_options key holding a fixed seed; providers with one receive ProviderInput.seed.
     seed_option: Optional[str] = None
+    # Optional callable returning max concurrent workers for a multi-artifact batch (e.g. multi-GPU pool).
+    parallelism: Optional[Callable[[str], int]] = None
 
 
 class ProviderRegistry:
@@ -105,7 +107,13 @@ def build_provider_registry(comfyui) -> ProviderRegistry:
     registry = ProviderRegistry()
 
     def prepare(workflow):
-        comfyui.switch_workflow(workflow)
+        # Multi-node pool binds workflow per coroutine via contextvar; avoid racing on shared state.
+        if getattr(comfyui, "pool", None) is None:
+            comfyui.switch_workflow(workflow)
+
+    def comfyui_parallelism(workflow: str) -> int:
+        pool = getattr(comfyui, "pool", None)
+        return pool.schedulable_capacity(workflow) if pool is not None else 1
 
     def h3_options(request):
         duration, aspect_ratio, audio = validate_minimax_h3_options(request.parameters.workflow_options)
@@ -138,7 +146,7 @@ def build_provider_registry(comfyui) -> ProviderRegistry:
     registry.register(
         "comfyui_qwen_image_21", QwenImage21Provider(comfyui),
         interrupt=comfyui.interrupt, prepare=prepare, validate=validate_qwen_image_21,
-        seed_option=QWEN_SEED_OPTION,
+        seed_option=QWEN_SEED_OPTION, parallelism=comfyui_parallelism,
     )
     registry.register("pixel_lab", PixelLabProvider())
     return registry

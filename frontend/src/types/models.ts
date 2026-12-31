@@ -67,6 +67,7 @@ export interface ChatSession {
 export interface ChatSessionGroup {
   id: number;
   name: string;
+  system_key?: string | null;
   is_pinned: boolean;
   is_collapsed: boolean;
   created_at: number;

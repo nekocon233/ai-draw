@@ -179,6 +179,61 @@ class SessionGroupTests(unittest.TestCase):
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.client.request(method, path, json=payload).status_code, 401)
 
+    def test_system_group_blocks_rename_and_delete_but_allows_collapse_pin_and_moves(self):
+        with self.sessions() as db:
+            sys_group = ChatSessionGroup(
+                user_id=1, name='Agent', system_key='agent', is_pinned=False, is_collapsed=True,
+            )
+            db.add(sys_group)
+            db.commit()
+            sys_id = sys_group.id
+
+        groups = self.client.get('/api/chat/session-groups').json()
+        self.assertEqual(groups[0]['system_key'], 'agent')
+        self.assertTrue(groups[0]['is_collapsed'])
+        # Rename and delete rejected for system groups.
+        self.assertEqual(self.client.patch(f'/api/chat/session-groups/{sys_id}', json={'name': '别的'}).status_code, 400)
+        self.assertEqual(self.client.delete(f'/api/chat/session-groups/{sys_id}').status_code, 400)
+        # Collapse and pin allowed.
+        updated = self.client.patch(f'/api/chat/session-groups/{sys_id}', json={'is_collapsed': False, 'is_pinned': True})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual((updated.json()['is_collapsed'], updated.json()['is_pinned']), (False, True))
+        # Moving sessions in and out works freely.
+        self.assertEqual(self.move(sys_id, 'old').status_code, 200)
+        self.assertEqual(self.move(None, 'old').status_code, 200)
+
+    def test_agent_group_migration_moves_only_ungrouped_agent_sessions_once(self):
+        classroom = self.group('classroom')
+        t_agent = datetime(2021, 5, 1)
+        with self.sessions() as db:
+            db.add_all([
+                ChatSession(user_id=1, session_id='ag-1', title='Agent · 试画', group_id=None, updated_at=t_agent),
+                ChatSession(user_id=1, session_id='ag-grouped', title='Agent · classroom', group_id=classroom['id'], updated_at=t_agent),
+                ChatSession(user_id=1, session_id='user-plain', title='我自己的画', group_id=None, updated_at=t_agent),
+            ])
+            db.commit()
+
+        with self.engine.begin() as conn:
+            migrate_session_groups(conn)
+
+        with self.sessions() as db:
+            agent_group = db.query(ChatSessionGroup).filter_by(user_id=1, system_key='agent').one()
+            self.assertEqual((agent_group.name, agent_group.is_collapsed, agent_group.is_pinned), ('Agent', True, False))
+            self.assertEqual(db.query(ChatSession).filter_by(session_id='ag-1').one().group_id, agent_group.id)
+            self.assertEqual(db.query(ChatSession).filter_by(session_id='ag-1').one().updated_at, t_agent)
+            # Already grouped classroom session and plain user session stay untouched.
+            self.assertEqual(db.query(ChatSession).filter_by(session_id='ag-grouped').one().group_id, classroom['id'])
+            self.assertIsNone(db.query(ChatSession).filter_by(session_id='user-plain').one().group_id)
+            # User 2 has no Agent sessions -> no empty Agent group created.
+            self.assertIsNone(db.query(ChatSessionGroup).filter_by(user_id=2, system_key='agent').first())
+
+        # If the user later moves an Agent session back to ungrouped, a restart migration respects that choice.
+        self.assertEqual(self.move(None, 'ag-1').status_code, 200)
+        with self.engine.begin() as conn:
+            migrate_session_groups(conn)
+        with self.sessions() as db:
+            self.assertIsNone(db.query(ChatSession).filter_by(session_id='ag-1').one().group_id)
+
 
 @unittest.skipUnless(os.environ.get('SESSION_GROUPS_TEST_DATABASE_URL'), 'requires an isolated PostgreSQL test database')
 class SessionGroupMigrationTests(unittest.TestCase):

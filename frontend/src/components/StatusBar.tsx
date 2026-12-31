@@ -72,8 +72,9 @@ export function AccountMenu({ collapsed = false }: { collapsed?: boolean }) {
 }
 
 export default function StatusBar() {
-  const { isGenerating, isGeneratingPrompt, error, clearError, isServiceAvailable, serviceStatusChecked } = useAppStore(useShallow(state => ({
+  const { isGenerating, activeTaskCount, isGeneratingPrompt, error, clearError, isServiceAvailable, serviceStatusChecked } = useAppStore(useShallow(state => ({
     isGenerating: state.isGenerating,
+    activeTaskCount: Object.keys(state.activeTasksBySession).length,
     isGeneratingPrompt: state.isGeneratingPrompt,
     error: state.error,
     clearError: state.clearError,
@@ -82,13 +83,14 @@ export default function StatusBar() {
   })));
 
   const serviceUnavailable = serviceStatusChecked && !isServiceAvailable;
-  if (!isGenerating && !isGeneratingPrompt && !error && !serviceUnavailable) return null;
+  const anyGenerating = isGenerating || activeTaskCount > 0;
+  if (!anyGenerating && !isGeneratingPrompt && !error && !serviceUnavailable) return null;
 
   return (
     <div className="app-status-bar" role="status" aria-live="polite">
-      {isGenerating && (
+      {anyGenerating && (
         <Tag icon={<LoadingOutlined />} color="processing">
-          正在生成
+          {activeTaskCount > 1 ? `正在生成 (${activeTaskCount})` : '正在生成'}
         </Tag>
       )}
       {isGeneratingPrompt && (

@@ -6,7 +6,12 @@ import { buildSync } from 'esbuild';
 import type { AppState } from '../src/stores/appStore.ts';
 import type { apiService } from '../src/api/services.ts';
 import type { ChatSession, ChatSessionGroup } from '../src/types/models.ts';
-import { buildSessionSections } from '../src/utils/sessionGroups.ts';
+import {
+  buildSessionSections,
+  displaySessionTitle,
+  resolveNewSessionGroupId,
+  summarizeSectionBadges,
+} from '../src/utils/sessionGroups.ts';
 
 const bundle = buildSync({
   stdin: {
@@ -221,4 +226,38 @@ test('logout discards late list loads and late group creation', async t => {
   assert.equal(f.store.getState().sessions.length, 0);
   assert.equal(f.store.getState().sessionGroups.length, 0);
   assert.equal(f.store.getState().sessionNavigationLoading, false);
+});
+
+test('system Agent folder stays below ungrouped by default and moves to top when pinned', () => {
+  const custom = group(1, { name: 'maid-world' });
+  const agent = group(2, { name: 'Agent', system_key: 'agent', is_collapsed: true });
+  const sessions = [session('u1', null), session('c1', 1), session('a1', 2, { title: 'Agent · 镜 01' })];
+
+  const collapsedOrder = buildSessionSections(sessions, [agent, custom], false);
+  assert.deepEqual(collapsedOrder.map(s => s.id), [1, null, 2]);
+  assert.equal(collapsedOrder[2].is_collapsed, true);
+  assert.deepEqual(collapsedOrder[2].sessions.map(s => s.id), ['a1']);
+
+  const pinnedOrder = buildSessionSections(sessions, [{ ...agent, is_pinned: true }, custom], false);
+  assert.deepEqual(pinnedOrder.map(s => s.id), [2, 1, null]);
+});
+
+test('new session from top button does not inherit the system Agent folder, and display strips redundant prefix', () => {
+  const custom = group(1, { name: 'classroom' });
+  const agent = group(2, { name: 'Agent', system_key: 'agent' });
+  const list = [session('s-custom', 1), session('s-agent', 2)];
+
+  assert.equal(resolveNewSessionGroupId('s-custom', list, [custom, agent]), 1);
+  assert.equal(resolveNewSessionGroupId('s-agent', list, [custom, agent]), null);
+
+  assert.equal(displaySessionTitle('Agent · 出厂编号 0001 试镜', 'agent'), '出厂编号 0001 试镜');
+  assert.equal(displaySessionTitle('Agent · 出厂编号 0001 试镜', null), 'Agent · 出厂编号 0001 试镜');
+  assert.equal(displaySessionTitle('Agent · ', 'agent'), 'Agent · ');
+
+  const badges = summarizeSectionBadges(
+    [session('a1', 2), session('a2', 2)],
+    { a1: { gate_id: 'g1' } },
+    { a2: { taskId: 't2' } },
+  );
+  assert.deepEqual(badges, { runningCount: 1, openGateCount: 1 });
 });

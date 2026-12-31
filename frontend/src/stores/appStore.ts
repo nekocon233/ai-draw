@@ -24,6 +24,7 @@ import { DEFAULT_CONFIG } from '../utils/constants';
 import type { ChatSession, ChatMessage, ApiChatMessage } from '../types/models';
 import { createGenerationSlice, type GenerationSlice } from '../features/generation/slice';
 import { createSessionGroupsSlice, type SessionGroupsSlice } from '../features/sessionGroups/slice';
+import { resolveNewSessionGroupId } from '../utils/sessionGroups';
 import type { MotionPromptSnapshot, PromptPreset, PromptPresetChoices, WorkflowMetadata, WorkflowParameterValue } from '../types/api';
 import { rememberWorkflowPromptPreset, resolveWorkflowPromptPreset, restorePromptPresetChoices } from '../utils/promptPresets';
 import { motionPromptSource, resolveMotionPrompt } from '../utils/motionPrompt';
@@ -666,7 +667,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
         sessions: current.sessions.map(item => item.id === sessionId ? { ...item, updated_at: Date.now() } : item),
         scrollToLatestRequest: current.scrollToLatestRequest + 1,
       }));
-      get().startGeneration(repeated.id, null);
+      get().startGeneration(repeated.id, null, sessionId);
       return { messageId: repeated.id, sessionId, appendResults: true };
     }
     const assistantMessage: ChatMessage = {
@@ -704,7 +705,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
       };
     });
     
-    get().startGeneration(`${messageId}-reply`, null);
+    get().startGeneration(`${messageId}-reply`, null, sessionId);
     // 登录用户：先落库用户消息，避免助手占位消息先写入导致轮次顺序反转。
     if (isLoggedIn()) {
       try {
@@ -746,7 +747,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
           ),
           error: '保存消息失败，请重试',
         }));
-        get().finishGeneration();
+        get().finishGeneration(sessionId);
         return null;
       }
     }
@@ -1007,7 +1008,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
         return message;
       }),
     }));
-    get().startGeneration(assistantMsgId, generationTaskId);
+    get().startGeneration(assistantMsgId, generationTaskId, sessionId);
 
     if (!isLoggedIn()) saveGuestSessionHistory(sessionId, get().chatHistory);
 
@@ -1035,16 +1036,19 @@ export const useAppStore = create<AppState>((set, get, store) => ({
       });
     } catch (err) {
       console.error('重新生成失败:', err);
-      if (get().currentGenerationTaskId !== generationTaskId) return;
-      set((current) => ({
-        chatHistory: current.chatHistory.map((message) => {
-          if (message.id === userMsgId) return userMsg;
-          if (message.id === assistantMsgId) return { ...message, images: previousAssistantImages };
-          return message;
-        }),
-        error: '重新生成未启动，已保留原结果',
-      }));
-      get().finishGeneration();
+      const tracked = get().activeTasksBySession[sessionId];
+      if (tracked?.taskId !== generationTaskId) return;
+      if (get().currentSessionId === sessionId) {
+        set((current) => ({
+          chatHistory: current.chatHistory.map((message) => {
+            if (message.id === userMsgId) return userMsg;
+            if (message.id === assistantMsgId) return { ...message, images: previousAssistantImages };
+            return message;
+          }),
+          error: '重新生成未启动，已保留原结果',
+        }));
+      }
+      get().finishGeneration(sessionId, generationTaskId);
     }
   },
   clearChatHistory: () => set({ chatHistory: [], hasEarlierMessages: false }),
@@ -1105,7 +1109,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
     sessionConfigLoadSequence += 1;
     sessionConfigSaves.clear();
     get().resetSessionNavigation();
-    get().finishGeneration();
+    get().clearAllGenerations();
     set({
       currentSessionId: null, composerSessionId: null, sessionConfigStatus: 'idle',
       sessionConfigError: null, sessionConfigSaveError: null, sessions: [],
@@ -1357,7 +1361,8 @@ export const useAppStore = create<AppState>((set, get, store) => ({
   createSession: (title?: string, groupId?: number | null) => withSessionNavigationChange(get(), async () => {
     const state = get();
     const targetGroupId = groupId === undefined
-      ? state.sessions.find(session => session.id === state.currentSessionId)?.group_id ?? null : groupId;
+      ? resolveNewSessionGroupId(state.currentSessionId, state.sessions, state.sessionGroups)
+      : groupId;
     const sequence = ++sessionSwitchSequence;
     const accountEpoch = sessionAccountEpoch;
     sessionConfigLoadSequence += 1;
@@ -1417,6 +1422,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
       chatHistory: [], // 清空当前聊天历史
       hasEarlierMessages: false,
     }));
+    get().syncCurrentSessionGeneration(sessionId);
     
     // 为新会话初始化配置（使用默认工作流的默认参数）
     const newSessionConfig = {
@@ -1450,6 +1456,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
           ),
           ...(sequence === sessionSwitchSequence ? { currentSessionId: realSessionId } : {}),
         }));
+        if (sequence === sessionSwitchSequence) get().syncCurrentSessionGeneration(realSessionId);
         
         // Only the still-selected creation may change the active session preference.
         if (sequence === sessionSwitchSequence) void apiService.updateUserConfig({ current_session_id: realSessionId })
@@ -1544,6 +1551,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
     const state = get();
     
     // 如果删除的是当前会话，切换到其他会话
+    get().finishGeneration(sessionId);
     if (state.currentSessionId === sessionId) {
       const otherSessions = state.sessions.filter(s => s.id !== sessionId);
       if (otherSessions.length > 0) {
@@ -1588,6 +1596,7 @@ export const useAppStore = create<AppState>((set, get, store) => ({
     void state.saveSessionConfig(true);
     set({ currentSessionId: sessionId, composerSessionId: null, sessionConfigStatus: 'loading',
       sessionConfigError: null, sessionConfigSaveError: null, hasEarlierMessages: false });
+    get().syncCurrentSessionGeneration(sessionId);
     
     // 持久化 currentSessionId（登录用户保存到后端配置，游客保存到 localStorage）
     if (isLoggedIn()) {
@@ -1620,7 +1629,13 @@ export const useAppStore = create<AppState>((set, get, store) => ({
         }));
         
         if (switchSequence === sessionSwitchSequence && get().currentSessionId === sessionId) {
-        set({ chatHistory, hasEarlierMessages: response.has_more === true });
+          set({ chatHistory, hasEarlierMessages: response.has_more === true });
+          const running = get().activeTasksBySession[sessionId];
+          if (running) {
+            for (const [idxStr, item] of Object.entries(running.partialMedia)) {
+              get().appendChatMedia(running.messageId, item.image, Number(idxStr), item.seed);
+            }
+          }
         }
       } catch (error) {
         console.error('加载会话历史失败:', error);

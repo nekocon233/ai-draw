@@ -7,7 +7,7 @@ from typing import Any, Callable, Optional
 from .contracts import TaskContext
 
 logger = logging.getLogger(__name__)
-PUBLIC_FIELDS = frozenset({"is_service_available", "workflow_type"})
+PUBLIC_FIELDS = frozenset({"is_service_available", "workflow_type", "service_nodes"})
 
 
 @dataclass(frozen=True)

@@ -103,6 +103,8 @@ class ProviderInput:
     seed: Optional[int] = None
     # Local path of the motion reference video, resolved inside the upload directory.
     motion_video: Optional[str] = None
+    # Owning generation task identifier for node-pool cancellation tracking.
+    task_id: Optional[str] = None
 
 
 @dataclass(frozen=True)

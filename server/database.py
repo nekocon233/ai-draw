@@ -1,7 +1,8 @@
 """
 数据库连接和会话管理
 """
-from sqlalchemy import create_engine, text
+from datetime import datetime
+from sqlalchemy import create_engine, inspect as sa_inspect, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 from contextlib import contextmanager
 from utils.config_loader import get_database_config
@@ -29,19 +30,93 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
+def migrate_ungrouped_agent_sessions(conn):
+    """一次性为尚无 Agent 系统分组的账号归类历史未分组 Agent 会话；不动已手动整理进项目分组的会话。"""
+    inspector = sa_inspect(conn)
+    tables = set(inspector.get_table_names())
+    if "chat_sessions" not in tables or "chat_session_groups" not in tables:
+        return
+    session_cols = {col["name"] for col in inspector.get_columns("chat_sessions")}
+    if not {"user_id", "session_id", "title", "group_id"}.issubset(session_cols):
+        return
+
+    match_clauses = ["s.title LIKE 'Agent%'"]
+    if "review_gates" in tables:
+        match_clauses.append("EXISTS (SELECT 1 FROM review_gates g WHERE g.session_id = s.session_id)")
+    if "chat_messages" in tables:
+        msg_cols = {col["name"] for col in inspector.get_columns("chat_messages")}
+        if "workflow" in msg_cols:
+            match_clauses.append(
+                "EXISTS (SELECT 1 FROM chat_messages m "
+                "WHERE m.session_id = s.session_id AND m.workflow IN ('agent_post', 'agent_gate'))"
+            )
+    agent_predicate = "(" + " OR ".join(match_clauses) + ")"
+
+    user_rows = conn.execute(text(
+        f"SELECT DISTINCT s.user_id FROM chat_sessions s "
+        f"WHERE s.group_id IS NULL AND {agent_predicate} "
+        f"AND NOT EXISTS ("
+        f"  SELECT 1 FROM chat_session_groups g "
+        f"  WHERE g.user_id = s.user_id AND g.system_key = 'agent'"
+        f")"
+    )).fetchall()
+
+    now = datetime.now()
+    for (user_id,) in user_rows:
+        conn.execute(
+            text(
+                "INSERT INTO chat_session_groups (user_id, name, system_key, is_pinned, is_collapsed, created_at) "
+                "VALUES (:user_id, 'Agent', 'agent', FALSE, TRUE, :created_at)"
+            ),
+            {"user_id": user_id, "created_at": now},
+        )
+        group_id = conn.execute(
+            text(
+                "SELECT id FROM chat_session_groups "
+                "WHERE user_id = :user_id AND system_key = 'agent'"
+            ),
+            {"user_id": user_id},
+        ).scalar_one()
+        update_sql = (
+            f"UPDATE chat_sessions SET group_id = :group_id"
+            + (", updated_at = updated_at" if "updated_at" in session_cols else "")
+            + f" WHERE user_id = :user_id AND group_id IS NULL AND session_id IN ("
+            f"SELECT s.session_id FROM chat_sessions s WHERE s.user_id = :user_id AND s.group_id IS NULL AND {agent_predicate})"
+        )
+        conn.execute(text(update_sql), {"group_id": group_id, "user_id": user_id})
+
+
 def migrate_session_groups(conn):
-    """create_all 创建分组表后，为已有部署补上归属和未分组折叠状态。"""
-    conn.execute(text(
-        "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS group_id INTEGER "
-        "REFERENCES chat_session_groups(id) ON DELETE SET NULL"
-    ))
-    conn.execute(text(
-        "CREATE INDEX IF NOT EXISTS ix_chat_sessions_group_id ON chat_sessions (group_id)"
-    ))
-    conn.execute(text(
-        "ALTER TABLE user_configs ADD COLUMN IF NOT EXISTS ungrouped_collapsed "
-        "BOOLEAN NOT NULL DEFAULT FALSE"
-    ))
+    """create_all 创建分组表后，为已有部署补上归属、未分组折叠状态及 Agent 系统分组。"""
+    inspector = sa_inspect(conn)
+    if "chat_sessions" in inspector.get_table_names():
+        session_cols = {col["name"] for col in inspector.get_columns("chat_sessions")}
+        if "group_id" not in session_cols:
+            conn.execute(text(
+                "ALTER TABLE chat_sessions ADD COLUMN group_id INTEGER "
+                "REFERENCES chat_session_groups(id) ON DELETE SET NULL"
+            ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_chat_sessions_group_id ON chat_sessions (group_id)"
+        ))
+    if "user_configs" in inspector.get_table_names():
+        cfg_cols = {col["name"] for col in inspector.get_columns("user_configs")}
+        if "ungrouped_collapsed" not in cfg_cols:
+            conn.execute(text(
+                "ALTER TABLE user_configs ADD COLUMN ungrouped_collapsed "
+                "BOOLEAN NOT NULL DEFAULT FALSE"
+            ))
+    if "chat_session_groups" in inspector.get_table_names():
+        group_cols = {col["name"] for col in inspector.get_columns("chat_session_groups")}
+        if "system_key" not in group_cols:
+            conn.execute(text(
+                "ALTER TABLE chat_session_groups ADD COLUMN system_key VARCHAR(32)"
+            ))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_session_groups_user_system_key "
+            "ON chat_session_groups (user_id, system_key) WHERE system_key IS NOT NULL"
+        ))
+    migrate_ungrouped_agent_sessions(conn)
 
 
 def init_db():
