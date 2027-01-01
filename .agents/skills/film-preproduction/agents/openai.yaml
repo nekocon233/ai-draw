@@ -1,4 +1,4 @@
 interface:
   display_name: "影视制作与验收"
-  short_description: "从二维设定到成片，优先改造已有资产，对照原稿检查角色近景，按三次用户验收推进"
-  default_prompt: "用 $film-preproduction 核对委托和验收记录，新片先交二维设定，分镜通过后先选资产，人物按原稿与已选特征检查近景。"
+  short_description: "从二维设定到成片，先审视频预渲染，再逐镜选材、混剪和复核声画"
+  default_prompt: "用 $film-preproduction 核对本轮委托与验收记录，新片先做二维设定，动态样片经我认可后再按镜头制作，交付前检查画质和声画节奏。"
