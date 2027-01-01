@@ -5,6 +5,7 @@ import type { ApiChatMessage, ChatMessage } from '../../types/models';
 import { buildMediaSeeds } from '../../utils/generationSeed';
 import { isLoggedIn } from '../../utils/helpers';
 import { createAgentEventHandler } from './events';
+import { isGateNoticeStorageKey } from './gateNotices';
 import { useGateStore } from './gateStore';
 import { mergeSessionTail, withReplyPlaceholder } from './sessionTail';
 
@@ -119,8 +120,15 @@ export function startAgentBridge(): () => void {
       void useGateStore.getState().load(sessionId);
     }
   });
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || isGateNoticeStorageKey(event.key)) {
+      useGateStore.getState().syncNoticePreferences();
+    }
+  };
+  window.addEventListener('storage', onStorage);
   return () => {
     unsubscribe();
+    window.removeEventListener('storage', onStorage);
     deferred.clear();
     rerun.clear();
     useGateStore.getState().reset();

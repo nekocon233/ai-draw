@@ -10,4 +10,7 @@ export const agentApi = {
 
   submitGate: (gateId: string, body: { decision: GateDecision; note?: string }): Promise<ReviewGate> =>
     client.post(`/agent/gates/${encodeURIComponent(gateId)}/submit`, body),
+
+  cancelGate: (gateId: string, reason = ''): Promise<ReviewGate> =>
+    client.post(`/agent/gates/${encodeURIComponent(gateId)}/cancel`, { reason }),
 };

@@ -129,6 +129,18 @@
   gap: 8px;
 }
 
+.review-gate-cancel {
+  margin-right: auto;
+}
+
+.review-gate-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 @media (max-width: 600px) {
   .review-gate-bar {
     padding: 8px 10px;
@@ -146,6 +158,12 @@
 
   .review-gate-actions > .ant-btn {
     flex: 1 1 0;
+  }
+
+  .review-gate-cancel {
+    margin-right: 0;
+    flex: 1 0 100%;
+    order: 3;
   }
 }
 

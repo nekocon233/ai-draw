@@ -1,16 +1,21 @@
 import { useState } from 'react';
-import { Tag, Button, Dropdown } from 'antd';
-import { LoadingOutlined, UserOutlined, LogoutOutlined, LoginOutlined } from '@ant-design/icons';
+import { App, Tag, Button, Dropdown } from 'antd';
+import type { MenuProps } from 'antd';
+import { LoadingOutlined, UserOutlined, LogoutOutlined, LoginOutlined, BellOutlined } from '@ant-design/icons';
 import { useAppStore } from '../stores/appStore';
 import { useShallow } from 'zustand/react/shallow';
 import LoginModal from './LoginModal';
 import { apiService } from '../api/services';
+import { useGateStore } from '../features/agent/gateStore';
 import { isLoggedIn as checkLoggedIn, getUsername, getAccessToken, clearAccessToken } from '../utils/helpers';
 import { clearExpansionDrafts } from '../utils/promptExpansionDrafts';
 
 export function AccountMenu({ collapsed = false }: { collapsed?: boolean }) {
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [username, setUsername] = useState(getUsername() || '');
+  const noticesMuted = useGateStore(state => state.noticesMuted);
+  const setNoticesMuted = useGateStore(state => state.setNoticesMuted);
+  const { message } = App.useApp();
   const isLoggedIn = checkLoggedIn();
 
   const handleLogout = async () => {
@@ -28,7 +33,20 @@ export function AccountMenu({ collapsed = false }: { collapsed?: boolean }) {
     window.location.reload();
   };
 
-  const userMenuItems = [
+  const toggleGateNotices = () => {
+    const nextMuted = !noticesMuted;
+    setNoticesMuted(nextMuted);
+    void message.info(nextMuted ? '已关闭「Agent 等你审核」弹窗提醒' : '已开启「Agent 等你审核」弹窗提醒');
+  };
+
+  const userMenuItems: MenuProps['items'] = [
+    {
+      key: 'gate-notices',
+      icon: <BellOutlined />,
+      label: noticesMuted ? '开启审核弹窗提醒' : '关闭审核弹窗提醒',
+      onClick: toggleGateNotices,
+    },
+    { type: 'divider' },
     {
       key: 'logout',
       icon: <LogoutOutlined />,
